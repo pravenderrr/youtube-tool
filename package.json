@@ -1,0 +1,17 @@
+{
+  "name": "youtube-tool",
+  "version": "1.0.0",
+  "private": true,
+  "description": "YouTube Tool - Channel Playlist Finder, Multi-Resolution Video/Playlist/Channel Downloader with Google Drive Integration",
+  "scripts": {
+    "dev": "concurrently -n API,WEB -c blue,magenta \"npm run dev:server\" \"npm run dev:client\"",
+    "dev:server": "npm --prefix server run dev",
+    "dev:client": "npm --prefix client run dev",
+    "build": "npm --prefix server run build && npm --prefix client run build",
+    "typecheck": "npm --prefix server run typecheck && npm --prefix client run typecheck",
+    "start": "npm --prefix server run start"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}
