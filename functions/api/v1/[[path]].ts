@@ -331,6 +331,7 @@ async function fetchInnertubePlayer(videoId: string) {
     },
   ];
 
+  let lastReason = '';
   let lastStatus = 400;
   for (const c of clients) {
     const res = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false&alt=json', {
@@ -353,11 +354,18 @@ async function fetchInnertubePlayer(videoId: string) {
     const data = (await res.json()) as any;
     const formats = data?.streamingData?.formats ?? [];
     const adaptive = data?.streamingData?.adaptiveFormats ?? [];
-    if ([...formats, ...adaptive].some((f: any) => Boolean(f.url)) || data?.videoDetails?.title) {
+    if ([...formats, ...adaptive].some((f: any) => Boolean(f.url))) {
       return { info: data, userAgent: c.ua };
     }
+    if (data?.playabilityStatus?.reason) {
+      lastReason = data.playabilityStatus.reason;
+    }
   }
-  throw new Error(`YouTube player returned HTTP ${lastStatus} for video "${videoId}".`);
+  throw new Error(
+    lastReason
+      ? `YouTube blocked Cloudflare edge download: ${lastReason}. Use the local YouTube Tool app on your PC for downloading.`
+      : `YouTube player returned HTTP ${lastStatus} with no playable streams for "${videoId}".`
+  );
 }
 
 function selectInnertubeFormat(info: any, resolution: string) {
@@ -606,28 +614,55 @@ export async function onRequest(context: EventContext): Promise<Response> {
 
     if (route === '/youtube/video/info' && method === 'GET') {
       const videoId = parseVideoId(url.searchParams.get('url') || '');
-      const { info } = await fetchInnertubePlayer(videoId);
-      const details = info.videoDetails || {};
-      const durationSec = Number(details.lengthSeconds || 0);
-      const thumbs = details.thumbnail?.thumbnails || [];
-      return json({
-        id: videoId,
-        title: details.title || `YouTube Video (${videoId})`,
-        description: details.shortDescription || '',
-        thumbnailUrl: thumbs[thumbs.length - 1]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-        durationSeconds: durationSec,
-        durationLabel: formatSeconds(durationSec),
-        channelTitle: details.author || 'YouTube Creator',
-        url: `https://www.youtube.com/watch?v=${videoId}`,
-        availableResolutions: [
-          { resolution: 'highest', label: 'Best Available', formatLabel: 'Best Available (Auto)', hasAudio: true },
-          { resolution: '1080p', label: '1080p', formatLabel: '1080p Full HD', hasAudio: true },
-          { resolution: '720p', label: '720p', formatLabel: '720p HD', hasAudio: true },
-          { resolution: '480p', label: '480p', formatLabel: '480p SD', hasAudio: true },
-          { resolution: '360p', label: '360p', formatLabel: '360p Compact', hasAudio: true },
-          { resolution: 'audio_only', label: 'Audio Only', formatLabel: 'Audio Only (M4A)', hasAudio: true },
-        ],
-      });
+      try {
+        const { info } = await fetchInnertubePlayer(videoId);
+        const details = info.videoDetails || {};
+        const durationSec = Number(details.lengthSeconds || 0);
+        const thumbs = details.thumbnail?.thumbnails || [];
+        return json({
+          id: videoId,
+          title: details.title || `YouTube Video (${videoId})`,
+          description: details.shortDescription || '',
+          thumbnailUrl: thumbs[thumbs.length - 1]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+          durationSeconds: durationSec,
+          durationLabel: formatSeconds(durationSec),
+          channelTitle: details.author || 'YouTube Creator',
+          url: `https://www.youtube.com/watch?v=${videoId}`,
+          availableResolutions: [
+            { resolution: 'highest', label: 'Best Available', formatLabel: 'Best Available (Auto)', hasAudio: true },
+            { resolution: '1080p', label: '1080p', formatLabel: '1080p Full HD', hasAudio: true },
+            { resolution: '720p', label: '720p', formatLabel: '720p HD', hasAudio: true },
+            { resolution: '480p', label: '480p', formatLabel: '480p SD', hasAudio: true },
+            { resolution: '360p', label: '360p', formatLabel: '360p Compact', hasAudio: true },
+            { resolution: 'audio_only', label: 'Audio Only', formatLabel: 'Audio Only (M4A)', hasAudio: true },
+          ],
+        });
+      } catch (innertubeErr) {
+        if (!ytKey) throw innertubeErr;
+        const ytRes = await ytApiFetch('videos', { part: 'snippet,contentDetails', id: videoId }, ytKey);
+        const item = ytRes.items?.[0];
+        if (!item) throw innertubeErr;
+        const dur = formatIsoDuration(item.contentDetails?.duration || '');
+        const thumbs = item.snippet?.thumbnails;
+        return json({
+          id: videoId,
+          title: item.snippet?.title || `YouTube Video (${videoId})`,
+          description: item.snippet?.description || '',
+          thumbnailUrl: thumbs?.maxres?.url || thumbs?.high?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+          durationSeconds: dur.seconds,
+          durationLabel: dur.label,
+          channelTitle: item.snippet?.channelTitle || 'YouTube Creator',
+          url: `https://www.youtube.com/watch?v=${videoId}`,
+          availableResolutions: [
+            { resolution: 'highest', label: 'Best Available', formatLabel: 'Best Available (Auto)', hasAudio: true },
+            { resolution: '1080p', label: '1080p', formatLabel: '1080p Full HD', hasAudio: true },
+            { resolution: '720p', label: '720p', formatLabel: '720p HD', hasAudio: true },
+            { resolution: '480p', label: '480p', formatLabel: '480p SD', hasAudio: true },
+            { resolution: '360p', label: '360p', formatLabel: '360p Compact', hasAudio: true },
+            { resolution: 'audio_only', label: 'Audio Only', formatLabel: 'Audio Only (M4A)', hasAudio: true },
+          ],
+        });
+      }
     }
 
     // Downloads & Edge Streaming
