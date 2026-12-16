@@ -50,9 +50,55 @@ interface DriveSession {
 }
 
 const edgeJobs = new Map<string, EdgeJob>();
-let runtimeDriveClientId = '';
-let runtimeDriveClientSecret = '';
-let driveSession: DriveSession | null = null;
+
+function parseCookies(request: Request): Record<string, string> {
+  const header = request.headers.get('cookie') || '';
+  const result: Record<string, string> = {};
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx > 0) {
+      const k = part.slice(0, idx).trim();
+      const v = part.slice(idx + 1).trim();
+      result[k] = decodeURIComponent(v);
+    }
+  }
+  return result;
+}
+
+function makeCookie(name: string, value: string, maxAgeSec = 60 * 60 * 24 * 7): string {
+  return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=${maxAgeSec}`;
+}
+
+function getDriveConfigFromRequest(request: Request, env: Env): { clientId: string; clientSecret: string } {
+  const cookies = parseCookies(request);
+  if (cookies.yt_drive_cfg) {
+    try {
+      const parsed = JSON.parse(fromBase64Url(cookies.yt_drive_cfg)) as {
+        clientId?: string;
+        clientSecret?: string;
+      };
+      if (parsed.clientId && parsed.clientSecret) {
+        return { clientId: parsed.clientId, clientSecret: parsed.clientSecret };
+      }
+    } catch {
+      // Ignore malformed cookie
+    }
+  }
+  return {
+    clientId: (env.GOOGLE_CLIENT_ID || '').trim(),
+    clientSecret: (env.GOOGLE_CLIENT_SECRET || '').trim(),
+  };
+}
+
+function getDriveSessionFromRequest(request: Request): DriveSession | null {
+  const cookies = parseCookies(request);
+  if (!cookies.yt_drive_sess) return null;
+  try {
+    return JSON.parse(fromBase64Url(cookies.yt_drive_sess)) as DriveSession;
+  } catch {
+    return null;
+  }
+}
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify({ success: true, data }), {
@@ -314,11 +360,12 @@ export async function onRequest(context: EventContext): Promise<Response> {
   try {
     // Public routes
     if (route === '/health' && method === 'GET') {
+      const driveCfg = getDriveConfigFromRequest(request, env);
       return json({
         status: 'ok',
         environment: 'cloudflare-pages',
         youtubeApiConfigured: Boolean(env.YOUTUBE_API_KEY),
-        googleDriveConfigured: Boolean((runtimeDriveClientId || env.GOOGLE_CLIENT_ID) && (runtimeDriveClientSecret || env.GOOGLE_CLIENT_SECRET)),
+        googleDriveConfigured: Boolean(driveCfg.clientId && driveCfg.clientSecret),
         downloadDir: 'Browser / Google Drive',
       });
     }
@@ -355,8 +402,7 @@ export async function onRequest(context: EventContext): Promise<Response> {
       if (err) {
         return Response.redirect(`${url.origin}/?drive_error=${encodeURIComponent(err)}`, 302);
       }
-      const clientId = runtimeDriveClientId || env.GOOGLE_CLIENT_ID || '';
-      const clientSecret = runtimeDriveClientSecret || env.GOOGLE_CLIENT_SECRET || '';
+      const { clientId, clientSecret } = getDriveConfigFromRequest(request, env);
       const redirectUri = `${url.origin}/api/v1/drive/callback`;
 
       const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
@@ -380,13 +426,20 @@ export async function onRequest(context: EventContext): Promise<Response> {
       });
       const userData = (await userRes.json()) as { email?: string; name?: string };
 
-      driveSession = {
+      const newSession: DriveSession = {
         accessToken: tokenData.access_token,
         refreshToken: tokenData.refresh_token,
         userEmail: userData.email,
         userName: userData.name,
       };
-      return Response.redirect(`${url.origin}/?drive_connected=true`, 302);
+      const sessCookie = makeCookie('yt_drive_sess', toBase64Url(JSON.stringify(newSession)));
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: `${url.origin}/?drive_connected=true`,
+          'Set-Cookie': sessCookie,
+        },
+      });
     }
 
     // Auth guard for all remaining routes
@@ -662,36 +715,57 @@ export async function onRequest(context: EventContext): Promise<Response> {
 
     // Google Drive routes
     if (route === '/drive/status' && method === 'GET') {
-      const configured = Boolean(
-        (runtimeDriveClientId || env.GOOGLE_CLIENT_ID) &&
-          (runtimeDriveClientSecret || env.GOOGLE_CLIENT_SECRET)
-      );
+      const { clientId, clientSecret } = getDriveConfigFromRequest(request, env);
+      const sess = getDriveSessionFromRequest(request);
       return json({
-        configured,
-        connected: Boolean(driveSession?.accessToken),
-        userEmail: driveSession?.userEmail,
-        userName: driveSession?.userName,
+        configured: Boolean(clientId && clientSecret),
+        connected: Boolean(sess?.accessToken),
+        userEmail: sess?.userEmail,
+        userName: sess?.userName,
         folderName: env.GOOGLE_DRIVE_FOLDER_NAME || 'YouTube Tool Downloads',
-        folderId: driveSession?.folderId,
+        folderId: sess?.folderId,
       });
     }
 
     if (route === '/drive/config' && method === 'POST') {
       const body = (await request.json()) as { clientId?: string; clientSecret?: string };
-      runtimeDriveClientId = (body.clientId || '').trim();
-      runtimeDriveClientSecret = (body.clientSecret || '').trim();
-      return json({
-        configured: Boolean(runtimeDriveClientId && runtimeDriveClientSecret),
-        connected: Boolean(driveSession?.accessToken),
-        folderName: env.GOOGLE_DRIVE_FOLDER_NAME || 'YouTube Tool Downloads',
-      });
+      const clientId = (body.clientId || '').trim();
+      const clientSecret = (body.clientSecret || '').trim();
+      if (!clientId.endsWith('.apps.googleusercontent.com')) {
+        return errorJson(
+          'Invalid Google OAuth Client ID. It must end with ".apps.googleusercontent.com" (from Google Cloud Console -> Credentials -> OAuth 2.0 Client IDs).',
+          400,
+          'VALIDATION_ERROR'
+        );
+      }
+      if (!clientSecret) {
+        return errorJson('Google OAuth Client Secret is required.', 400, 'VALIDATION_ERROR');
+      }
+      const cfgCookie = makeCookie('yt_drive_cfg', toBase64Url(JSON.stringify({ clientId, clientSecret })));
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            configured: true,
+            connected: false,
+            folderName: env.GOOGLE_DRIVE_FOLDER_NAME || 'YouTube Tool Downloads',
+          },
+        }),
+        {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json',
+            'Set-Cookie': cfgCookie,
+          },
+        }
+      );
     }
 
     if (route === '/drive/auth-url' && method === 'GET') {
-      const clientId = runtimeDriveClientId || env.GOOGLE_CLIENT_ID || '';
-      if (!clientId) {
+      const { clientId } = getDriveConfigFromRequest(request, env);
+      if (!clientId || !clientId.endsWith('.apps.googleusercontent.com')) {
         return errorJson(
-          'Google Drive sign-in is not yet configured. Enter your Google OAuth Client ID & Secret in Settings.',
+          'Google Drive OAuth Client ID is missing or invalid. Enter a valid OAuth 2.0 Client ID (*.apps.googleusercontent.com) in Settings.',
           400,
           'VALIDATION_ERROR'
         );
@@ -710,24 +784,37 @@ export async function onRequest(context: EventContext): Promise<Response> {
     }
 
     if (route === '/drive/files' && method === 'GET') {
-      if (!driveSession?.accessToken) {
+      const sess = getDriveSessionFromRequest(request);
+      if (!sess?.accessToken) {
         return errorJson('Google Drive is not connected.', 401, 'UNAUTHORIZED');
       }
       const listRes = await fetch(
         'https://www.googleapis.com/drive/v3/files?fields=files(id,name,size,mimeType,createdTime,webViewLink)&orderBy=createdTime+desc&pageSize=50',
-        { headers: { Authorization: `Bearer ${driveSession.accessToken}` } }
+        { headers: { Authorization: `Bearer ${sess.accessToken}` } }
       );
       const data = (await listRes.json()) as { files?: any[] };
       return json(data.files ?? []);
     }
 
     if (route === '/drive/disconnect' && method === 'POST') {
-      driveSession = null;
-      return json({
-        configured: Boolean(runtimeDriveClientId || env.GOOGLE_CLIENT_ID),
-        connected: false,
-        folderName: env.GOOGLE_DRIVE_FOLDER_NAME || 'YouTube Tool Downloads',
-      });
+      const { clientId, clientSecret } = getDriveConfigFromRequest(request, env);
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            configured: Boolean(clientId && clientSecret),
+            connected: false,
+            folderName: env.GOOGLE_DRIVE_FOLDER_NAME || 'YouTube Tool Downloads',
+          },
+        }),
+        {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json',
+            'Set-Cookie': makeCookie('yt_drive_sess', '', 0),
+          },
+        }
+      );
     }
 
     return errorJson(`Route ${method} ${route} not found.`, 404, 'ROUTE_NOT_FOUND');

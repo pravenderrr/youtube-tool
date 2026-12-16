@@ -173,9 +173,11 @@ export function SettingsView() {
             <div style={{ fontSize: 13, fontWeight: 600 }}>
               Connect Your Google Drive App Credentials
             </div>
-            <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-              Enter your Google Cloud OAuth Client ID and Secret below to sign in and grant permission to{' '}
-              <code>{driveStatus.folderName}</code>.
+            <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+              Enter your Google Cloud OAuth 2.0 Client ID (<code>*.apps.googleusercontent.com</code>) and Client Secret.
+              <br />
+              Authorized Redirect URI in Google Cloud Console:{' '}
+              <code style={{ userSelect: 'all' }}>{window.location.origin}/api/v1/drive/callback</code>
             </div>
             <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
               <div style={{ flex: 1, minWidth: 220 }}>
