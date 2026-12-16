@@ -1,7 +1,8 @@
 /**
  * Cloudflare Pages Function handling all `/api/v1/*` routes on the edge.
- * Uses pure Web Standard APIs (fetch, crypto.subtle, URL, ReadableStream).
+ * Uses pure Web Standard APIs (fetch, crypto.subtle, URL, ReadableStream) + youtubei.js/web.
  */
+import { ClientType, Innertube } from 'youtubei.js/web';
 
 interface Env {
   YOUTUBE_API_KEY?: string;
@@ -297,60 +298,68 @@ async function resolveChannel(input: string, apiKey: string) {
   };
 }
 
+const IOS_UA = 'com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)';
+const ANDROID_UA = 'com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip';
+
 async function fetchInnertubePlayer(videoId: string) {
-  const res = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'User-Agent': 'com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip',
-    },
-    body: JSON.stringify({
-      videoId,
-      context: {
-        client: {
-          clientName: 'ANDROID',
-          clientVersion: '19.29.37',
-          androidSdkVersion: 34,
-          hl: 'en',
-          gl: 'US',
-        },
-      },
-    }),
-  });
-  if (!res.ok) {
-    throw new Error(`YouTube player returned HTTP ${res.status}`);
+  for (const [clientType, ua] of [
+    [ClientType.IOS, IOS_UA],
+    [ClientType.ANDROID, ANDROID_UA],
+  ] as const) {
+    try {
+      const yt = await Innertube.create({
+        client_type: clientType,
+        generate_session_locally: true,
+      });
+      const info = await yt.getBasicInfo(videoId);
+      const formats = info.streaming_data?.formats ?? [];
+      const adaptive = info.streaming_data?.adaptive_formats ?? [];
+      const hasUrl = [...formats, ...adaptive].some((f: any) => Boolean(f.url));
+      if (hasUrl || info.basic_info?.title) {
+        return { info, userAgent: ua };
+      }
+    } catch {
+      // Try next client
+    }
   }
-  return (await res.json()) as any;
+  throw new Error(`Unable to fetch playable streams for video "${videoId}".`);
 }
 
-function selectInnertubeFormat(playerData: any, resolution: string) {
-  const formats: any[] = playerData?.streamingData?.formats || [];
-  const adaptive: any[] = playerData?.streamingData?.adaptiveFormats || [];
+function selectInnertubeFormat(info: any, resolution: string) {
+  const formats: any[] = info?.streaming_data?.formats || [];
+  const adaptive: any[] = info?.streaming_data?.adaptive_formats || [];
   const all = [...formats, ...adaptive].filter((f) => Boolean(f.url));
 
   if (resolution === 'audio_only') {
     const audio = all
-      .filter((f) => f.mimeType?.startsWith('audio/'))
-      .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
+      .filter((f) => f.has_audio && !f.has_video)
+      .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0] ||
+      all.find((f) => f.has_audio);
     if (!audio) throw new Error('No audio stream found.');
-    const ext = audio.mimeType?.includes('webm') ? 'webm' : 'm4a';
+    const ext = audio.mime_type?.includes('webm') ? 'webm' : 'm4a';
     return { format: audio, ext, mimeType: ext === 'webm' ? 'audio/webm' : 'audio/mp4' };
   }
 
-  const combined = formats
-    .filter((f) => f.url && f.height)
+  const combined = all
+    .filter((f) => f.has_video && f.has_audio && f.height)
     .sort((a, b) => (b.height || 0) - (a.height || 0));
 
-  if (resolution === 'highest' && combined[0]) {
-    return { format: combined[0], ext: 'mp4', mimeType: 'video/mp4' };
+  const videoOnly = all
+    .filter((f) => f.has_video && f.height)
+    .sort((a, b) => (b.height || 0) - (a.height || 0));
+
+  if (resolution === 'highest') {
+    const best = combined[0] || videoOnly[0];
+    if (best) return { format: best, ext: 'mp4', mimeType: 'video/mp4' };
   }
 
   const targetH = Number.parseInt(resolution.replace('p', ''), 10);
+  const pool = combined.length > 0 ? combined : videoOnly;
   const chosen =
-    combined.find((f) => f.height === targetH) ||
-    combined.find((f) => (f.height || 0) <= targetH) ||
-    combined[0] ||
-    all.find((f) => f.mimeType?.startsWith('video/'));
+    pool.find((f) => f.height === targetH) ||
+    pool.find((f) => (f.height || 0) <= targetH) ||
+    pool[0] ||
+    all[0];
 
   if (!chosen) throw new Error('No downloadable video stream found.');
   return { format: chosen, ext: 'mp4', mimeType: 'video/mp4' };
@@ -559,15 +568,15 @@ export async function onRequest(context: EventContext): Promise<Response> {
 
     if (route === '/youtube/video/info' && method === 'GET') {
       const videoId = parseVideoId(url.searchParams.get('url') || '');
-      const player = await fetchInnertubePlayer(videoId);
-      const details = player.videoDetails || {};
-      const durationSec = Number(details.lengthSeconds || 0);
-      const thumbs = details.thumbnail?.thumbnails || [];
+      const { info } = await fetchInnertubePlayer(videoId);
+      const details = info.basic_info || {};
+      const durationSec = Number(details.duration || 0);
+      const thumbs = details.thumbnail || [];
       return json({
         id: videoId,
         title: details.title || `YouTube Video (${videoId})`,
-        description: details.shortDescription || '',
-        thumbnailUrl: thumbs[thumbs.length - 1]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+        description: details.short_description || '',
+        thumbnailUrl: thumbs[0]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
         durationSeconds: durationSec,
         durationLabel: formatSeconds(durationSec),
         channelTitle: details.author || 'YouTube Creator',
@@ -704,11 +713,11 @@ export async function onRequest(context: EventContext): Promise<Response> {
       const job = edgeJobs.get(fileMatch[1]);
       if (!job) return errorJson('Download job not found.', 404, 'NOT_FOUND');
 
-      const player = await fetchInnertubePlayer(job.videoId);
-      const { format, ext, mimeType } = selectInnertubeFormat(player, job.resolution);
+      const { info, userAgent } = await fetchInnertubePlayer(job.videoId);
+      const { format, ext, mimeType } = selectInnertubeFormat(info, job.resolution);
       const streamRes = await fetch(format.url, {
         headers: {
-          'User-Agent': 'com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip',
+          'User-Agent': userAgent,
         },
       });
       if (!streamRes.ok || !streamRes.body) {

@@ -142,8 +142,36 @@ async function processJob(jobId: string): Promise<void> {
   try {
     updateJob(jobId, { status: 'fetching_info', progress: 2 });
 
-    const yt = await Innertube.create({ client_type: ClientType.ANDROID });
-    const info = await yt.getBasicInfo(job.videoId);
+    const IOS_UA = 'com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)';
+    const ANDROID_UA = 'com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip';
+
+    let info: Awaited<ReturnType<Innertube['getBasicInfo']>> | null = null;
+    let userAgent = IOS_UA;
+
+    for (const [ct, ua] of [
+      [ClientType.IOS, IOS_UA],
+      [ClientType.ANDROID, ANDROID_UA],
+    ] as const) {
+      try {
+        const yt = await Innertube.create({ client_type: ct });
+        const candidate = await yt.getBasicInfo(job.videoId);
+        const all = [
+          ...(candidate.streaming_data?.formats ?? []),
+          ...(candidate.streaming_data?.adaptive_formats ?? []),
+        ];
+        if (all.some((f) => Boolean(f.url))) {
+          info = candidate;
+          userAgent = ua;
+          break;
+        }
+      } catch {
+        // Try next client
+      }
+    }
+
+    if (!info) {
+      throw new Error(`No playable streams returned for video "${job.videoId}".`);
+    }
 
     const resolvedTitle = info.basic_info.title || job.title;
     const resolvedThumb = info.basic_info.thumbnail?.[0]?.url ?? job.thumbnailUrl;
@@ -178,8 +206,7 @@ async function processJob(jobId: string): Promise<void> {
     const response = await fetch(format.url, {
       signal: controller.signal,
       headers: {
-        'User-Agent':
-          'com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip',
+        'User-Agent': userAgent,
       },
     });
 
