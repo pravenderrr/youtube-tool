@@ -112,6 +112,8 @@ interface AppState {
 
   serverHealth: ServerHealth | null;
   driveStatus: GoogleDriveStatus;
+  localFolderHandle: FileSystemDirectoryHandle | null;
+  localFolderName: string;
 
   jobs: DownloadJob[];
   toasts: ToastMessage[];
@@ -119,6 +121,8 @@ interface AppState {
   // Actions
   login: (email: string, password: string) => Promise<void>;
   logout: () => void;
+  pickLocalFolder: () => Promise<void>;
+  clearLocalFolder: () => void;
 
   setActiveTab: (tab: ActiveTab) => void;
   toggleTheme: () => void;
@@ -158,9 +162,40 @@ export const useAppStore = create<AppState>((set, get) => ({
     connected: false,
     folderName: 'YouTube Tool Downloads',
   },
+  localFolderHandle: null,
+  localFolderName: 'Browser Default Downloads',
 
   jobs: [],
   toasts: [],
+
+  pickLocalFolder: async () => {
+    const win = window as unknown as {
+      showDirectoryPicker?: (opts?: { mode?: string }) => Promise<FileSystemDirectoryHandle>;
+    };
+    if (!win.showDirectoryPicker) {
+      get().addToast({
+        tone: 'info',
+        title: 'Browser Folder Picker Unavailable',
+        description: 'Your browser will save files to your default Downloads folder.',
+      });
+      return;
+    }
+    try {
+      const handle = await win.showDirectoryPicker({ mode: 'readwrite' });
+      set({ localFolderHandle: handle, localFolderName: handle.name });
+      get().addToast({
+        tone: 'success',
+        title: 'Local Save Folder Selected',
+        description: `Files will save directly into "${handle.name}".`,
+      });
+    } catch {
+      // User cancelled picker
+    }
+  },
+
+  clearLocalFolder: () => {
+    set({ localFolderHandle: null, localFolderName: 'Browser Default Downloads' });
+  },
 
   login: async (email, password) => {
     const { token, user } = await authApi.login(email, password);
@@ -261,7 +296,35 @@ export const useAppStore = create<AppState>((set, get) => ({
   connectGoogleDrive: async () => {
     try {
       const { url } = await driveApi.getAuthUrl();
-      window.location.href = url;
+      const width = 520;
+      const height = 640;
+      const left = Math.round(window.screenX + (window.outerWidth - width) / 2);
+      const top = Math.round(window.screenY + (window.outerHeight - height) / 2);
+      const popup = window.open(
+        url,
+        'google_drive_auth',
+        `width=${width},height=${height},left=${left},top=${top},popup=yes`
+      );
+
+      if (!popup) {
+        window.location.href = url;
+        return;
+      }
+
+      const onMessage = (event: MessageEvent) => {
+        if (event.origin !== window.location.origin) return;
+        const data = event.data as { type?: string; success?: boolean } | null;
+        if (data?.type === 'drive_connected' && data.success) {
+          window.removeEventListener('message', onMessage);
+          void get().refreshSystemStatus();
+          get().addToast({
+            tone: 'success',
+            title: 'Google Drive Connected',
+            description: 'You can now save and access files in Google Drive.',
+          });
+        }
+      };
+      window.addEventListener('message', onMessage);
     } catch (error) {
       get().setActiveTab('settings');
       get().addToast({

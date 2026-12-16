@@ -25,6 +25,15 @@ export const driveController = {
     res.json({ success: true, data: status });
   },
 
+  async saveFolder(req: Request, res: Response): Promise<void> {
+    const schema = z.object({
+      folderName: z.string().min(1, 'Folder name is required.'),
+    });
+    const { folderName } = schema.parse(req.body);
+    const status = driveService.setFolderName(folderName);
+    res.json({ success: true, data: status });
+  },
+
   /**
    * GET /api/v1/drive/auth-url
    */
@@ -46,7 +55,14 @@ export const driveController = {
     }
 
     await driveService.handleCallback(code);
-    res.redirect(`${env.CLIENT_ORIGIN}/?drive_connected=true`);
+    res.send(`<!doctype html><html><body><script>
+      if (window.opener) {
+        window.opener.postMessage({ type: 'drive_connected', success: true }, '${env.CLIENT_ORIGIN}');
+        window.close();
+      } else {
+        window.location.replace('${env.CLIENT_ORIGIN}/?drive_connected=true');
+      }
+    </script><p>Google Drive connected. You can close this window.</p></body></html>`);
   },
 
   /**

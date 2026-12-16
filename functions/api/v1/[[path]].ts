@@ -90,6 +90,14 @@ function getDriveConfigFromRequest(request: Request, env: Env): { clientId: stri
   };
 }
 
+function getDriveFolderFromRequest(request: Request, env: Env): string {
+  const cookies = parseCookies(request);
+  if (cookies.yt_drive_folder && cookies.yt_drive_folder.trim()) {
+    return cookies.yt_drive_folder.trim();
+  }
+  return env.GOOGLE_DRIVE_FOLDER_NAME || 'YouTube Tool Downloads';
+}
+
 function getDriveSessionFromRequest(request: Request): DriveSession | null {
   const cookies = parseCookies(request);
   if (!cookies.yt_drive_sess) return null;
@@ -433,10 +441,18 @@ export async function onRequest(context: EventContext): Promise<Response> {
         userName: userData.name,
       };
       const sessCookie = makeCookie('yt_drive_sess', toBase64Url(JSON.stringify(newSession)));
-      return new Response(null, {
-        status: 302,
+      const html = `<!doctype html><html><body><script>
+        if (window.opener) {
+          window.opener.postMessage({ type: 'drive_connected', success: true }, window.location.origin);
+          window.close();
+        } else {
+          window.location.replace('/?drive_connected=true');
+        }
+      </script><p>Google Drive connected. You can close this window.</p></body></html>`;
+      return new Response(html, {
+        status: 200,
         headers: {
-          Location: `${url.origin}/?drive_connected=true`,
+          'Content-Type': 'text/html; charset=utf-8',
           'Set-Cookie': sessCookie,
         },
       });
@@ -717,14 +733,44 @@ export async function onRequest(context: EventContext): Promise<Response> {
     if (route === '/drive/status' && method === 'GET') {
       const { clientId, clientSecret } = getDriveConfigFromRequest(request, env);
       const sess = getDriveSessionFromRequest(request);
+      const folderName = getDriveFolderFromRequest(request, env);
       return json({
         configured: Boolean(clientId && clientSecret),
         connected: Boolean(sess?.accessToken),
         userEmail: sess?.userEmail,
         userName: sess?.userName,
-        folderName: env.GOOGLE_DRIVE_FOLDER_NAME || 'YouTube Tool Downloads',
+        folderName,
         folderId: sess?.folderId,
       });
+    }
+
+    if (route === '/drive/folder' && method === 'POST') {
+      const body = (await request.json()) as { folderName?: string };
+      const folderName = (body.folderName || '').trim();
+      if (!folderName) {
+        return errorJson('Folder name cannot be empty.', 400, 'VALIDATION_ERROR');
+      }
+      const { clientId, clientSecret } = getDriveConfigFromRequest(request, env);
+      const sess = getDriveSessionFromRequest(request);
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            configured: Boolean(clientId && clientSecret),
+            connected: Boolean(sess?.accessToken),
+            userEmail: sess?.userEmail,
+            userName: sess?.userName,
+            folderName,
+          },
+        }),
+        {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json',
+            'Set-Cookie': makeCookie('yt_drive_folder', folderName),
+          },
+        }
+      );
     }
 
     if (route === '/drive/config' && method === 'POST') {

@@ -52,6 +52,7 @@ router.get('/downloads/:id/file', asyncHandler(downloadController.downloadFile))
 // Google Drive OAuth & Integration
 router.get('/drive/status', asyncHandler(driveController.status));
 router.post('/drive/config', asyncHandler(driveController.saveConfig));
+router.post('/drive/folder', asyncHandler(driveController.saveFolder));
 router.get('/drive/auth-url', asyncHandler(driveController.authUrl));
 router.get('/drive/files', asyncHandler(driveController.listFiles));
 router.post('/drive/disconnect', asyncHandler(driveController.disconnect));

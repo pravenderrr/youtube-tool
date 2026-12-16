@@ -31,6 +31,7 @@ export interface DriveFileSummary {
 let runtimeClientId = env.GOOGLE_CLIENT_ID;
 let runtimeClientSecret = env.GOOGLE_CLIENT_SECRET;
 let runtimeRedirectUri = env.GOOGLE_REDIRECT_URI;
+let runtimeFolderName = env.GOOGLE_DRIVE_FOLDER_NAME;
 let session: StoredDriveSession | null = null;
 
 function isConfigured(): boolean {
@@ -64,6 +65,21 @@ export const driveService = {
   },
 
   /**
+   * Updates the target Google Drive folder name and resets cached folderId.
+   */
+  setFolderName(folderName: string): GoogleDriveStatus {
+    const trimmed = folderName.trim();
+    if (!trimmed) {
+      throw new ValidationError('Google Drive folder name cannot be empty.');
+    }
+    runtimeFolderName = trimmed;
+    if (session) {
+      session.folderId = undefined;
+    }
+    return this.getStatus();
+  },
+
+  /**
    * Returns current Google Drive connection & configuration status.
    */
   getStatus(): GoogleDriveStatus {
@@ -73,7 +89,7 @@ export const driveService = {
       userEmail: session?.userEmail,
       userName: session?.userName,
       userAvatar: session?.userAvatar,
-      folderName: env.GOOGLE_DRIVE_FOLDER_NAME,
+      folderName: runtimeFolderName,
       folderId: session?.folderId,
     };
   },
@@ -129,7 +145,7 @@ export const driveService = {
     oauth2Client.setCredentials(session.tokens);
     const drive = google.drive({ version: 'v3', auth: oauth2Client });
 
-    const safeName = env.GOOGLE_DRIVE_FOLDER_NAME.replace(/'/g, "\\'");
+    const safeName = runtimeFolderName.replace(/'/g, "\\'");
     const listRes = await drive.files.list({
       q: `name = '${safeName}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
       fields: 'files(id, name)',
@@ -143,7 +159,7 @@ export const driveService = {
 
     const createRes = await drive.files.create({
       requestBody: {
-        name: env.GOOGLE_DRIVE_FOLDER_NAME,
+        name: runtimeFolderName,
         mimeType: 'application/vnd.google-apps.folder',
       },
       fields: 'id',

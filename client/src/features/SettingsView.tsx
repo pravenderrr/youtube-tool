@@ -29,13 +29,19 @@ export function SettingsView() {
   const refreshSystemStatus = useAppStore((s) => s.refreshSystemStatus);
   const connectGoogleDrive = useAppStore((s) => s.connectGoogleDrive);
   const disconnectGoogleDrive = useAppStore((s) => s.disconnectGoogleDrive);
+  const localFolderName = useAppStore((s) => s.localFolderName);
+  const localFolderHandle = useAppStore((s) => s.localFolderHandle);
+  const pickLocalFolder = useAppStore((s) => s.pickLocalFolder);
+  const clearLocalFolder = useAppStore((s) => s.clearLocalFolder);
   const serverHealth = useAppStore((s) => s.serverHealth);
   const addToast = useAppStore((s) => s.addToast);
 
   const [apiKeyDraft, setApiKeyDraft] = useState(youtubeApiKey);
   const [clientIdDraft, setClientIdDraft] = useState('');
   const [clientSecretDraft, setClientSecretDraft] = useState('');
+  const [driveFolderDraft, setDriveFolderDraft] = useState(driveStatus.folderName);
   const [isSavingDriveConfig, setIsSavingDriveConfig] = useState(false);
+  const [isSavingFolder, setIsSavingFolder] = useState(false);
 
   const [driveFiles, setDriveFiles] = useState<DriveFileSummary[]>([]);
   const [isLoadingFiles, setIsLoadingFiles] = useState(false);
@@ -54,6 +60,10 @@ export function SettingsView() {
   }
 
   useEffect(() => {
+    setDriveFolderDraft(driveStatus.folderName);
+  }, [driveStatus.folderName]);
+
+  useEffect(() => {
     if (driveStatus.connected) {
       void loadDriveFiles();
     } else {
@@ -61,6 +71,28 @@ export function SettingsView() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [driveStatus.connected]);
+
+  async function saveDriveFolder(e: React.FormEvent) {
+    e.preventDefault();
+    setIsSavingFolder(true);
+    try {
+      await driveApi.saveFolder(driveFolderDraft);
+      await refreshSystemStatus();
+      addToast({
+        tone: 'success',
+        title: 'Google Drive Folder Updated',
+        description: `Files will be saved to "${driveFolderDraft.trim()}" in Google Drive.`,
+      });
+    } catch (err) {
+      addToast({
+        tone: 'error',
+        title: 'Folder Update Failed',
+        description: err instanceof Error ? err.message : 'Unable to save folder name',
+      });
+    } finally {
+      setIsSavingFolder(false);
+    }
+  }
 
   function saveApiKey(e: React.FormEvent) {
     e.preventDefault();
@@ -204,6 +236,37 @@ export function SettingsView() {
           </form>
         )}
 
+        {/* Google Drive Save Folder */}
+        <form
+          onSubmit={(e) => void saveDriveFolder(e)}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 10,
+            paddingTop: 12,
+            borderTop: '1px solid var(--border-hairline)',
+          }}
+        >
+          <div style={{ minWidth: 200 }}>
+            <div style={{ fontSize: 13.5, fontWeight: 600 }}>Google Drive Save Folder</div>
+            <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+              Folder name in your Google Drive where downloads are stored.
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 8, flex: 1, maxWidth: 360 }}>
+            <Input
+              placeholder="YouTube Tool Downloads"
+              value={driveFolderDraft}
+              onChange={(e) => setDriveFolderDraft(e.target.value)}
+            />
+            <Button type="submit" variant="secondary" isLoading={isSavingFolder}>
+              Save
+            </Button>
+          </div>
+        </form>
+
         {/* Drive Folder Files Browser */}
         {driveStatus.connected && (
           <div
@@ -324,6 +387,25 @@ export function SettingsView() {
             </div>
           </div>
           <DestinationToggle value={defaultDestination} onChange={setDefaultDestination} />
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
+          <div>
+            <div style={{ fontSize: 14, fontWeight: 600 }}>Local Save Location</div>
+            <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+              Current folder: <strong>{localFolderName}</strong>
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <Button variant="secondary" size="sm" icon={<FolderOpen size={14} />} onClick={() => void pickLocalFolder()}>
+              Choose Local Folder
+            </Button>
+            {localFolderHandle && (
+              <Button variant="ghost" size="sm" onClick={clearLocalFolder}>
+                Reset
+              </Button>
+            )}
+          </div>
         </div>
       </Card>
 

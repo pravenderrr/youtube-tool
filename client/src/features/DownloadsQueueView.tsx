@@ -45,7 +45,43 @@ function getStatusBadge(status: DownloadStatus) {
 
 export function DownloadsQueueView() {
   const jobs = useAppStore((s) => s.jobs);
+  const localFolderHandle = useAppStore((s) => s.localFolderHandle);
   const addToast = useAppStore((s) => s.addToast);
+
+  async function handleSaveToSelectedFolder(job: DownloadJob) {
+    const fileUrl = downloadApi.getFileDownloadUrl(job.id);
+    if (!localFolderHandle) {
+      window.location.href = fileUrl;
+      return;
+    }
+
+    try {
+      addToast({
+        tone: 'info',
+        title: 'Saving to Local Folder',
+        description: `Writing ${job.fileName ?? job.title} into "${localFolderHandle.name}"...`,
+      });
+      const res = await fetch(fileUrl);
+      if (!res.ok || !res.body) {
+        throw new Error(`HTTP ${res.status} while downloading file.`);
+      }
+      const safeName = (job.fileName || `${job.title}.mp4`).replace(/[<>:"/\\|?*]/g, '');
+      const fileHandle = await localFolderHandle.getFileHandle(safeName, { create: true });
+      const writable = await fileHandle.createWritable();
+      await res.body.pipeTo(writable);
+      addToast({
+        tone: 'success',
+        title: 'Saved to Local Folder',
+        description: `${safeName} saved in "${localFolderHandle.name}".`,
+      });
+    } catch (err) {
+      addToast({
+        tone: 'error',
+        title: 'Folder Save Failed',
+        description: err instanceof Error ? err.message : 'Unable to write to folder.',
+      });
+    }
+  }
 
   async function handleCancel(job: DownloadJob) {
     try {
@@ -219,12 +255,14 @@ export function DownloadsQueueView() {
                     )}
 
                     {job.status === 'completed' && job.localFilePath && (
-                      <a
-                        href={downloadApi.getFileDownloadUrl(job.id)}
-                        className="apple-btn secondary sm"
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        icon={<Download size={13} />}
+                        onClick={() => void handleSaveToSelectedFolder(job)}
                       >
-                        <Download size={13} /> Save File
-                      </a>
+                        {localFolderHandle ? `Save to ${localFolderHandle.name}` : 'Save File'}
+                      </Button>
                     )}
 
                     {isActive && (

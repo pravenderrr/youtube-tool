@@ -26,6 +26,13 @@ export const driveApi = {
     });
   },
 
+  saveFolder(folderName: string): Promise<GoogleDriveStatus> {
+    return apiRequest<GoogleDriveStatus>('/drive/folder', {
+      method: 'POST',
+      body: JSON.stringify({ folderName }),
+    });
+  },
+
   getAuthUrl(): Promise<{ url: string }> {
     return apiRequest<{ url: string }>('/drive/auth-url');
   },
