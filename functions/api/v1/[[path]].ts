@@ -1,8 +1,7 @@
 /**
  * Cloudflare Pages Function handling all `/api/v1/*` routes on the edge.
- * Uses pure Web Standard APIs (fetch, crypto.subtle, URL, ReadableStream) + youtubei.js/web.
+ * Uses pure Web Standard APIs (fetch, crypto.subtle, URL, ReadableStream).
  */
-import { ClientType, Innertube } from 'youtubei.js/web';
 
 interface Env {
   YOUTUBE_API_KEY?: string;
@@ -298,54 +297,93 @@ async function resolveChannel(input: string, apiKey: string) {
   };
 }
 
-const IOS_UA = 'com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)';
-const ANDROID_UA = 'com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip';
+const IOS_UA = 'com.google.ios.youtube/20.11.6 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)';
+const ANDROID_UA = 'com.google.android.youtube/20.11.6 (Linux; U; Android 14) gzip';
 
 async function fetchInnertubePlayer(videoId: string) {
-  for (const [clientType, ua] of [
-    [ClientType.IOS, IOS_UA],
-    [ClientType.ANDROID, ANDROID_UA],
-  ] as const) {
-    try {
-      const yt = await Innertube.create({
-        client_type: clientType,
-        generate_session_locally: true,
-      });
-      const info = await yt.getBasicInfo(videoId);
-      const formats = info.streaming_data?.formats ?? [];
-      const adaptive = info.streaming_data?.adaptive_formats ?? [];
-      const hasUrl = [...formats, ...adaptive].some((f: any) => Boolean(f.url));
-      if (hasUrl || info.basic_info?.title) {
-        return { info, userAgent: ua };
-      }
-    } catch {
-      // Try next client
+  const clients = [
+    {
+      ua: IOS_UA,
+      clientIdHeader: '5',
+      clientVersion: '20.11.6',
+      clientContext: {
+        clientName: 'IOS',
+        clientVersion: '20.11.6',
+        deviceMake: 'Apple',
+        deviceModel: 'iPhone16,2',
+        osName: 'iPhone',
+        osVersion: '17.5.1',
+        hl: 'en',
+        gl: 'US',
+      },
+    },
+    {
+      ua: ANDROID_UA,
+      clientIdHeader: '3',
+      clientVersion: '20.11.6',
+      clientContext: {
+        clientName: 'ANDROID',
+        clientVersion: '20.11.6',
+        androidSdkVersion: 34,
+        hl: 'en',
+        gl: 'US',
+      },
+    },
+  ];
+
+  let lastStatus = 400;
+  for (const c of clients) {
+    const res = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false&alt=json', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': c.ua,
+        'X-YouTube-Client-Name': c.clientIdHeader,
+        'X-YouTube-Client-Version': c.clientVersion,
+      },
+      body: JSON.stringify({
+        videoId,
+        racyCheckOk: true,
+        contentCheckOk: true,
+        context: { client: c.clientContext },
+      }),
+    });
+    lastStatus = res.status;
+    if (!res.ok) continue;
+    const data = (await res.json()) as any;
+    const formats = data?.streamingData?.formats ?? [];
+    const adaptive = data?.streamingData?.adaptiveFormats ?? [];
+    if ([...formats, ...adaptive].some((f: any) => Boolean(f.url)) || data?.videoDetails?.title) {
+      return { info: data, userAgent: c.ua };
     }
   }
-  throw new Error(`Unable to fetch playable streams for video "${videoId}".`);
+  throw new Error(`YouTube player returned HTTP ${lastStatus} for video "${videoId}".`);
 }
 
 function selectInnertubeFormat(info: any, resolution: string) {
-  const formats: any[] = info?.streaming_data?.formats || [];
-  const adaptive: any[] = info?.streaming_data?.adaptive_formats || [];
+  const formats: any[] = info?.streamingData?.formats || [];
+  const adaptive: any[] = info?.streamingData?.adaptiveFormats || [];
   const all = [...formats, ...adaptive].filter((f) => Boolean(f.url));
+
+  const hasVideo = (f: any) => f.mimeType?.startsWith('video/') || Boolean(f.width);
+  const hasAudio = (f: any) => f.mimeType?.startsWith('audio/') || Boolean(f.audioChannels);
 
   if (resolution === 'audio_only') {
     const audio = all
-      .filter((f) => f.has_audio && !f.has_video)
+      .filter((f) => hasAudio(f) && !hasVideo(f))
       .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0] ||
-      all.find((f) => f.has_audio);
+      all.find((f) => hasAudio(f));
     if (!audio) throw new Error('No audio stream found.');
-    const ext = audio.mime_type?.includes('webm') ? 'webm' : 'm4a';
+    const ext = audio.mimeType?.includes('webm') ? 'webm' : 'm4a';
     return { format: audio, ext, mimeType: ext === 'webm' ? 'audio/webm' : 'audio/mp4' };
   }
 
-  const combined = all
-    .filter((f) => f.has_video && f.has_audio && f.height)
+  const combined = formats
+    .filter((f) => Boolean(f.url) && f.height)
     .sort((a, b) => (b.height || 0) - (a.height || 0));
 
   const videoOnly = all
-    .filter((f) => f.has_video && f.height)
+    .filter((f) => hasVideo(f) && f.height)
     .sort((a, b) => (b.height || 0) - (a.height || 0));
 
   if (resolution === 'highest') {
@@ -569,14 +607,14 @@ export async function onRequest(context: EventContext): Promise<Response> {
     if (route === '/youtube/video/info' && method === 'GET') {
       const videoId = parseVideoId(url.searchParams.get('url') || '');
       const { info } = await fetchInnertubePlayer(videoId);
-      const details = info.basic_info || {};
-      const durationSec = Number(details.duration || 0);
-      const thumbs = details.thumbnail || [];
+      const details = info.videoDetails || {};
+      const durationSec = Number(details.lengthSeconds || 0);
+      const thumbs = details.thumbnail?.thumbnails || [];
       return json({
         id: videoId,
         title: details.title || `YouTube Video (${videoId})`,
-        description: details.short_description || '',
-        thumbnailUrl: thumbs[0]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+        description: details.shortDescription || '',
+        thumbnailUrl: thumbs[thumbs.length - 1]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
         durationSeconds: durationSec,
         durationLabel: formatSeconds(durationSec),
         channelTitle: details.author || 'YouTube Creator',
