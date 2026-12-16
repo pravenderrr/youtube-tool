@@ -7,9 +7,25 @@ import { logger } from './utils/logger.js';
 
 const app = express();
 
+const allowedOrigins = new Set([
+  env.CLIENT_ORIGIN,
+  'http://localhost:5173',
+  'https://youtube-tool-av7.pages.dev',
+]);
+
 app.use(
   cors({
-    origin: env.CLIENT_ORIGIN,
+    origin: (origin, callback) => {
+      if (
+        !origin ||
+        allowedOrigins.has(origin) ||
+        origin.endsWith('.youtube-tool-av7.pages.dev')
+      ) {
+        callback(null, true);
+      } else {
+        callback(new Error(`CORS blocked for origin: ${origin}`));
+      }
+    },
     credentials: true,
   })
 );
