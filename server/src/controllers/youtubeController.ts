@@ -10,7 +10,7 @@ function getApiKeyOverride(req: Request): string | undefined {
   return z.string().max(128).parse(trimmed);
 }
 
-function createDisconnectSignal(req: Request, res: Response): {
+function createDisconnectSignal(_req: Request, res: Response): {
   signal: AbortSignal;
   cleanup: () => void;
 } {
@@ -20,10 +20,10 @@ function createDisconnectSignal(req: Request, res: Response): {
       controller.abort();
     }
   };
-  req.on('close', onClose);
+  res.on('close', onClose);
   return {
     signal: controller.signal,
-    cleanup: () => req.off('close', onClose),
+    cleanup: () => res.off('close', onClose),
   };
 }
 
