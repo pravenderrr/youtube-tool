@@ -1,7 +1,8 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import { Auth, google } from 'googleapis';
 import { env } from '../config/env.js';
-import type { GoogleDriveStatus } from '../types/youtube.js';
+import type { DriveFileSummary, GoogleDriveStatus } from '../types/youtube.js';
 import { UnauthorizedError, ValidationError } from '../utils/errors.js';
 import { logger } from '../utils/logger.js';
 
@@ -19,20 +20,15 @@ interface StoredDriveSession {
   folderId?: string;
 }
 
-export interface DriveFileSummary {
-  id: string;
-  name: string;
-  size?: string;
-  mimeType?: string;
-  createdTime?: string;
-  webViewLink?: string;
-}
-
 let runtimeClientId = env.GOOGLE_CLIENT_ID;
 let runtimeClientSecret = env.GOOGLE_CLIENT_SECRET;
 let runtimeRedirectUri = env.GOOGLE_REDIRECT_URI;
 let runtimeFolderName = env.GOOGLE_DRIVE_FOLDER_NAME;
 let session: StoredDriveSession | null = null;
+const pendingOAuthStates = new Map<string, number>();
+
+const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+const MAX_UPLOAD_RETRIES = 3;
 
 function isConfigured(): boolean {
   return runtimeClientId.trim().length > 0 && runtimeClientSecret.trim().length > 0;
@@ -51,13 +47,84 @@ function createOAuthClient() {
   );
 }
 
+/**
+ * Creates an authenticated OAuth2 client that automatically persists refreshed tokens.
+ */
+function createAuthedOAuthClient() {
+  if (!session?.tokens) {
+    throw new UnauthorizedError('Google Drive is not connected.');
+  }
+  const oauth2Client = createOAuthClient();
+  oauth2Client.setCredentials(session.tokens);
+  oauth2Client.on('tokens', (refreshed) => {
+    if (!session) return;
+    session.tokens = {
+      ...session.tokens,
+      ...refreshed,
+      refresh_token: refreshed.refresh_token ?? session.tokens.refresh_token,
+    };
+    logger.info('DriveService', 'Refreshed Google Drive OAuth access token.');
+  });
+  return oauth2Client;
+}
+
+function escapeDriveQueryValue(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+function isTransientError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const anyErr = err as { code?: string | number; status?: number; response?: { status?: number } };
+  const status = anyErr.status ?? anyErr.response?.status;
+  if (typeof status === 'number' && (status === 429 || status >= 500)) {
+    return true;
+  }
+  const code = String(anyErr.code ?? '');
+  return ['ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'EAI_AGAIN', 'ENOTFOUND'].includes(code);
+}
+
+async function withExponentialBackoff<T>(
+  operation: () => Promise<T>,
+  maxAttempts = MAX_UPLOAD_RETRIES
+): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await operation();
+    } catch (err) {
+      lastError = err;
+      if (attempt >= maxAttempts || !isTransientError(err)) {
+        throw err;
+      }
+      const delayMs = 500 * Math.pow(2, attempt - 1);
+      logger.warn(
+        'DriveService',
+        `Transient Drive error (attempt ${attempt}/${maxAttempts}), retrying in ${delayMs}ms`
+      );
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  throw lastError;
+}
+
 export const driveService = {
   /**
    * Updates Google OAuth credentials at runtime from the app UI.
    */
   setOAuthConfig(clientId: string, clientSecret: string, redirectUri?: string): GoogleDriveStatus {
-    runtimeClientId = clientId.trim();
-    runtimeClientSecret = clientSecret.trim();
+    const trimmedId = clientId.trim();
+    const trimmedSecret = clientSecret.trim();
+    if (!trimmedId.endsWith('.apps.googleusercontent.com')) {
+      throw new ValidationError(
+        'Invalid Google OAuth Client ID. Expected a value ending with ".apps.googleusercontent.com".'
+      );
+    }
+    if (!trimmedSecret) {
+      throw new ValidationError('Google OAuth Client Secret is required.');
+    }
+
+    runtimeClientId = trimmedId;
+    runtimeClientSecret = trimmedSecret;
     if (redirectUri && redirectUri.trim()) {
       runtimeRedirectUri = redirectUri.trim();
     }
@@ -69,8 +136,8 @@ export const driveService = {
    */
   setFolderName(folderName: string): GoogleDriveStatus {
     const trimmed = folderName.trim();
-    if (!trimmed) {
-      throw new ValidationError('Google Drive folder name cannot be empty.');
+    if (!trimmed || trimmed.length > 120) {
+      throw new ValidationError('Google Drive folder name must be 1–120 characters.');
     }
     runtimeFolderName = trimmed;
     if (session) {
@@ -95,23 +162,33 @@ export const driveService = {
   },
 
   /**
-   * Generates the Google OAuth 2.0 authorization URL.
+   * Generates the Google OAuth 2.0 authorization URL with a CSRF state nonce.
    */
   getAuthUrl(): string {
     const oauth2Client = createOAuthClient();
+    const state = crypto.randomBytes(24).toString('hex');
+    pendingOAuthStates.set(state, Date.now() + OAUTH_STATE_TTL_MS);
+
     return oauth2Client.generateAuthUrl({
       access_type: 'offline',
       prompt: 'consent',
       scope: SCOPES,
+      state,
     });
   },
 
   /**
-   * Exchanges OAuth callback code for tokens and loads user profile + target folder.
+   * Validates OAuth state, exchanges callback code for tokens, and loads user profile + target folder.
    */
-  async handleCallback(code: string): Promise<GoogleDriveStatus> {
+  async handleCallback(code: string, state: string): Promise<GoogleDriveStatus> {
     if (!code) {
       throw new ValidationError('Missing authorization code from Google OAuth callback.');
+    }
+
+    const expiresAt = pendingOAuthStates.get(state);
+    pendingOAuthStates.delete(state);
+    if (!state || !expiresAt || expiresAt < Date.now()) {
+      throw new UnauthorizedError('Invalid or expired OAuth state parameter.');
     }
 
     const oauth2Client = createOAuthClient();
@@ -137,33 +214,32 @@ export const driveService = {
    * Ensures the destination folder exists in the user's Google Drive.
    */
   async ensureTargetFolder(): Promise<string> {
-    if (!session?.tokens) {
-      throw new UnauthorizedError('Google Drive is not connected.');
-    }
-
-    const oauth2Client = createOAuthClient();
-    oauth2Client.setCredentials(session.tokens);
+    const oauth2Client = createAuthedOAuthClient();
     const drive = google.drive({ version: 'v3', auth: oauth2Client });
 
-    const safeName = runtimeFolderName.replace(/'/g, "\\'");
-    const listRes = await drive.files.list({
-      q: `name = '${safeName}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
-      fields: 'files(id, name)',
-      spaces: 'drive',
-    });
+    const safeName = escapeDriveQueryValue(runtimeFolderName);
+    const listRes = await withExponentialBackoff(() =>
+      drive.files.list({
+        q: `name = '${safeName}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
+        fields: 'files(id, name)',
+        spaces: 'drive',
+      })
+    );
 
     const existing = listRes.data.files?.[0];
     if (existing?.id) {
       return existing.id;
     }
 
-    const createRes = await drive.files.create({
-      requestBody: {
-        name: runtimeFolderName,
-        mimeType: 'application/vnd.google-apps.folder',
-      },
-      fields: 'id',
-    });
+    const createRes = await withExponentialBackoff(() =>
+      drive.files.create({
+        requestBody: {
+          name: runtimeFolderName,
+          mimeType: 'application/vnd.google-apps.folder',
+        },
+        fields: 'id',
+      })
+    );
 
     if (!createRes.data.id) {
       throw new Error('Failed to create destination folder in Google Drive.');
@@ -176,23 +252,21 @@ export const driveService = {
    * Lists files stored inside the app's Google Drive folder.
    */
   async listFolderFiles(): Promise<DriveFileSummary[]> {
-    if (!session?.tokens) {
-      throw new UnauthorizedError('Google Drive is not connected.');
-    }
-
-    const oauth2Client = createOAuthClient();
-    oauth2Client.setCredentials(session.tokens);
+    const oauth2Client = createAuthedOAuthClient();
     const drive = google.drive({ version: 'v3', auth: oauth2Client });
 
-    const folderId = session.folderId ?? (await this.ensureTargetFolder());
-    session.folderId = folderId;
+    const folderId = session?.folderId ?? (await this.ensureTargetFolder());
+    if (session) session.folderId = folderId;
 
-    const res = await drive.files.list({
-      q: `'${folderId}' in parents and trashed = false`,
-      fields: 'files(id, name, size, mimeType, createdTime, webViewLink)',
-      orderBy: 'createdTime desc',
-      pageSize: 100,
-    });
+    const safeFolderId = escapeDriveQueryValue(folderId);
+    const res = await withExponentialBackoff(() =>
+      drive.files.list({
+        q: `'${safeFolderId}' in parents and trashed = false`,
+        fields: 'files(id, name, size, mimeType, createdTime, webViewLink)',
+        orderBy: 'createdTime desc',
+        pageSize: 100,
+      })
+    );
 
     return (res.data.files ?? []).map((f) => ({
       id: f.id ?? '',
@@ -206,34 +280,51 @@ export const driveService = {
   },
 
   /**
-   * Uploads a local file to the connected Google Drive folder.
+   * Streams a local file to the connected Google Drive folder with automatic token refresh
+   * and transient-error retries.
    */
   async uploadFile(
     localFilePath: string,
     fileName: string,
-    mimeType: string
+    mimeType: string,
+    onProgress?: (percent: number) => void
   ): Promise<{ fileId: string; webViewLink: string }> {
-    if (!session?.tokens) {
-      throw new UnauthorizedError('Google Drive is not connected. Please sign in first.');
-    }
-
-    const oauth2Client = createOAuthClient();
-    oauth2Client.setCredentials(session.tokens);
+    const oauth2Client = createAuthedOAuthClient();
     const drive = google.drive({ version: 'v3', auth: oauth2Client });
 
-    const folderId = session.folderId ?? (await this.ensureTargetFolder());
-    session.folderId = folderId;
+    const folderId = session?.folderId ?? (await this.ensureTargetFolder());
+    if (session) session.folderId = folderId;
 
-    const response = await drive.files.create({
-      requestBody: {
-        name: fileName,
-        parents: [folderId],
-      },
-      media: {
-        mimeType,
-        body: fs.createReadStream(localFilePath),
-      },
-      fields: 'id, webViewLink',
+    const totalSize = fs.existsSync(localFilePath)
+      ? fs.statSync(localFilePath).size
+      : 0;
+
+    const response = await withExponentialBackoff(async () => {
+      const readStream = fs.createReadStream(localFilePath);
+      let uploaded = 0;
+
+      if (onProgress && totalSize > 0) {
+        readStream.on('data', (chunk: Buffer | string) => {
+          uploaded += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
+          onProgress(Math.min(100, Math.round((uploaded / totalSize) * 100)));
+        });
+      }
+
+      try {
+        return await drive.files.create({
+          requestBody: {
+            name: fileName,
+            parents: [folderId],
+          },
+          media: {
+            mimeType,
+            body: readStream,
+          },
+          fields: 'id, webViewLink',
+        });
+      } finally {
+        readStream.destroy();
+      }
     });
 
     const fileId = response.data.id;

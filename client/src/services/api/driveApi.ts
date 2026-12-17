@@ -1,14 +1,7 @@
-import type { GoogleDriveStatus } from '../../types/youtube';
+import type { DriveFileSummary, GoogleDriveStatus } from '../../types/youtube';
 import { apiRequest } from './apiClient';
 
-export interface DriveFileSummary {
-  id: string;
-  name: string;
-  size?: string;
-  mimeType?: string;
-  createdTime?: string;
-  webViewLink?: string;
-}
+export type { DriveFileSummary };
 
 export const driveApi = {
   getStatus(): Promise<GoogleDriveStatus> {

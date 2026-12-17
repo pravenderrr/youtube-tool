@@ -2,37 +2,59 @@ import type {
   ServerHealth,
   YouTubeChannelInfo,
   YouTubePlaylist,
+  YouTubeResolveResponse,
   YouTubeVideoSummary,
 } from '../../types/youtube';
 import { apiRequest } from './apiClient';
 
 export const youtubeApi = {
-  getHealth(): Promise<ServerHealth> {
-    return apiRequest<ServerHealth>('/health');
+  getHealth(signal?: AbortSignal): Promise<ServerHealth> {
+    return apiRequest<ServerHealth>('/health', { signal });
   },
 
-  findChannelPlaylists(channel: string): Promise<{
+  resolveYouTubeUrl(
+    payload: {
+      url: string;
+      forceKind?: 'video' | 'playlist';
+      pageToken?: string;
+      refresh?: boolean;
+    },
+    signal?: AbortSignal
+  ): Promise<YouTubeResolveResponse> {
+    return apiRequest<YouTubeResolveResponse>('/youtube/resolve', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    });
+  },
+
+  findChannelPlaylists(
+    channel: string,
+    signal?: AbortSignal
+  ): Promise<{
     channel: YouTubeChannelInfo;
     playlists: YouTubePlaylist[];
   }> {
     const q = encodeURIComponent(channel.trim());
-    return apiRequest(`/youtube/channel/playlists?channel=${q}`);
+    return apiRequest(`/youtube/channel/playlists?channel=${q}`, { signal });
   },
 
   getChannelVideos(
     channel: string,
-    limit = 100
+    limit = 100,
+    signal?: AbortSignal
   ): Promise<{
     channel: YouTubeChannelInfo;
     videos: YouTubeVideoSummary[];
   }> {
     const q = encodeURIComponent(channel.trim());
-    return apiRequest(`/youtube/channel/videos?channel=${q}&limit=${limit}`);
+    return apiRequest(`/youtube/channel/videos?channel=${q}&limit=${limit}`, { signal });
   },
 
   getPlaylistVideos(
     playlist: string,
-    limit = 200
+    limit = 200,
+    signal?: AbortSignal
   ): Promise<{
     playlistId: string;
     playlistTitle: string;
@@ -40,11 +62,11 @@ export const youtubeApi = {
     videos: YouTubeVideoSummary[];
   }> {
     const q = encodeURIComponent(playlist.trim());
-    return apiRequest(`/youtube/playlist/videos?playlist=${q}&limit=${limit}`);
+    return apiRequest(`/youtube/playlist/videos?playlist=${q}&limit=${limit}`, { signal });
   },
 
-  getVideoInfo(url: string): Promise<YouTubeVideoSummary> {
+  getVideoInfo(url: string, signal?: AbortSignal): Promise<YouTubeVideoSummary> {
     const q = encodeURIComponent(url.trim());
-    return apiRequest(`/youtube/video/info?url=${q}`);
+    return apiRequest(`/youtube/video/info?url=${q}`, { signal });
   },
 };

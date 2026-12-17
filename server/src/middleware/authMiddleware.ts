@@ -1,13 +1,14 @@
 import type { NextFunction, Request, Response } from 'express';
 import { authService, type AuthUser } from '../services/authService.js';
-import { UnauthorizedError } from '../utils/errors.js';
+import { ForbiddenError, UnauthorizedError } from '../utils/errors.js';
 
 export interface AuthenticatedRequest extends Request {
   user?: AuthUser;
 }
 
 /**
- * Extracts bearer token from Authorization header or `token` query param (for SSE/file downloads).
+ * Extracts bearer token from Authorization header and verifies it.
+ * Differentiates 401 (missing/invalid/expired token) from 403 (forbidden).
  */
 export function requireAuth(
   req: AuthenticatedRequest,
@@ -15,16 +16,19 @@ export function requireAuth(
   next: NextFunction
 ): void {
   const authHeader = req.header('authorization');
-  let token = '';
-
-  if (authHeader && authHeader.toLowerCase().startsWith('bearer ')) {
-    token = authHeader.slice(7).trim();
-  } else if (typeof req.query.token === 'string') {
-    token = req.query.token.trim();
+  if (!authHeader) {
+    next(new UnauthorizedError('Please sign in to access YouTube Tool.'));
+    return;
   }
 
+  if (!authHeader.toLowerCase().startsWith('bearer ')) {
+    next(new ForbiddenError('Unsupported authorization scheme. Expected Bearer token.'));
+    return;
+  }
+
+  const token = authHeader.slice(7).trim();
   if (!token) {
-    next(new UnauthorizedError('Please sign in to access YouTube Tool.'));
+    next(new UnauthorizedError('Missing bearer token.'));
     return;
   }
 

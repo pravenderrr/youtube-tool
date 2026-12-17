@@ -4,11 +4,6 @@ import fs from 'fs';
 import path from 'path';
 import { v4 as uuidv4 } from 'uuid';
 import { ClientType, Innertube } from 'youtubei.js';
-
-const ffmpegPath: string | null =
-  typeof ffmpegStaticImport === 'string'
-    ? ffmpegStaticImport
-    : (ffmpegStaticImport as unknown as { default?: string | null })?.default ?? null;
 import { env } from '../config/env.js';
 import type {
   DownloadDestination,
@@ -17,14 +12,24 @@ import type {
 } from '../types/youtube.js';
 import { NotFoundError, UnauthorizedError, ValidationError } from '../utils/errors.js';
 import {
+  assertPathInsideDir,
   ensureDirSync,
   getUniqueFilePath,
   sanitizeFilename,
 } from '../utils/fileUtils.js';
 import { logger } from '../utils/logger.js';
 import { parseVideoId } from '../utils/youtubeUrlParser.js';
-import { ensureYtDlpBinary, YTDlpWrap } from '../utils/ytDlpBinary.js';
+import {
+  ensureYtDlpBinary,
+  killProcessTree,
+  spawnYtDlp,
+} from '../utils/ytDlpBinary.js';
 import { driveService } from './driveService.js';
+
+const ffmpegPath: string | null =
+  typeof ffmpegStaticImport === 'string'
+    ? ffmpegStaticImport
+    : (ffmpegStaticImport as unknown as { default?: string | null })?.default ?? null;
 
 export interface EnqueueVideoInput {
   videoUrl: string;
@@ -35,30 +40,69 @@ export interface EnqueueVideoInput {
   playlistTitle?: string;
 }
 
+const MAX_STORED_JOBS = 200;
+const PROGRESS_THROTTLE_MS = 250;
+
 const jobs = new Map<string, DownloadJob>();
 const activeControllers = new Map<string, { abort: () => void }>();
+const lastEmitAt = new Map<string, number>();
 const queue: string[] = [];
 let runningCount = 0;
+let isShuttingDown = false;
 
 export const downloadEvents = new EventEmitter();
 
-function emitJobUpdate(job: DownloadJob): void {
+function emitJobUpdate(job: DownloadJob, force = false): void {
+  const now = Date.now();
+  const prev = lastEmitAt.get(job.id) ?? 0;
+  if (!force && now - prev < PROGRESS_THROTTLE_MS) {
+    return;
+  }
+  lastEmitAt.set(job.id, now);
   downloadEvents.emit('job_update', { ...job });
 }
 
-function updateJob(id: string, patch: Partial<DownloadJob>): DownloadJob {
+function updateJob(id: string, patch: Partial<DownloadJob>, forceEmit = false): DownloadJob {
   const existing = jobs.get(id);
   if (!existing) {
     throw new NotFoundError(`Download job "${id}" not found.`);
   }
+  const statusChanged = patch.status !== undefined && patch.status !== existing.status;
   const updated: DownloadJob = {
     ...existing,
     ...patch,
     updatedAt: new Date().toISOString(),
   };
   jobs.set(id, updated);
-  emitJobUpdate(updated);
+  emitJobUpdate(updated, forceEmit || statusChanged || updated.progress === 100);
   return updated;
+}
+
+function cleanupPartialFiles(filePath?: string): void {
+  if (!filePath) return;
+  const candidates = [filePath, `${filePath}.part`, `${filePath}.ytdl`];
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) {
+        fs.unlinkSync(candidate);
+      }
+    } catch {
+      // Best-effort cleanup
+    }
+  }
+}
+
+function pruneFinishedJobsIfNeeded(): void {
+  if (jobs.size <= MAX_STORED_JOBS) return;
+  const finished = Array.from(jobs.values())
+    .filter((j) => ['completed', 'failed', 'cancelled'].includes(j.status))
+    .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
+
+  for (const job of finished) {
+    if (jobs.size <= MAX_STORED_JOBS) break;
+    jobs.delete(job.id);
+    lastEmitAt.delete(job.id);
+  }
 }
 
 function buildYtDlpFormatSelector(resolution: VideoResolution): {
@@ -112,19 +156,25 @@ function parseSizeToBytes(sizeStr?: string): number {
   return Math.round(val * (mult[unit] ?? 1));
 }
 
+function isCancelled(jobId: string): boolean {
+  return isShuttingDown || jobs.get(jobId)?.status === 'cancelled';
+}
+
 async function processJob(jobId: string): Promise<void> {
   const job = jobs.get(jobId);
-  if (!job || job.status === 'cancelled') {
+  if (!job || isCancelled(jobId)) {
     return;
   }
 
+  let localFilePath: string | undefined;
+  let keepLocalFile = false;
+
   try {
-    updateJob(jobId, { status: 'fetching_info', progress: 2 });
+    updateJob(jobId, { status: 'fetching_info', progress: 2 }, true);
 
     const ytDlpPath = await ensureYtDlpBinary();
-    const ytDlp = new YTDlpWrap(ytDlpPath);
+    if (isCancelled(jobId)) return;
 
-    // Resolve title & thumbnail quickly if still generic
     let resolvedTitle = job.title;
     let resolvedThumb = job.thumbnailUrl;
     try {
@@ -136,26 +186,35 @@ async function processJob(jobId: string): Promise<void> {
       // Non-fatal: yt-dlp still downloads by videoUrl
     }
 
+    if (isCancelled(jobId)) return;
+
     const { formatArg, ext, mimeType, extraArgs } = buildYtDlpFormatSelector(
       job.resolution
     );
 
     const targetDir = job.playlistTitle
-      ? path.join(env.DOWNLOAD_DIR, sanitizeFilename(job.playlistTitle))
+      ? assertPathInsideDir(
+          env.DOWNLOAD_DIR,
+          path.join(env.DOWNLOAD_DIR, sanitizeFilename(job.playlistTitle))
+        )
       : env.DOWNLOAD_DIR;
 
     const safeTitle = sanitizeFilename(resolvedTitle);
-    const localFilePath = getUniqueFilePath(targetDir, safeTitle, ext);
+    localFilePath = getUniqueFilePath(targetDir, safeTitle, ext);
     const fileName = path.basename(localFilePath);
 
-    updateJob(jobId, {
-      title: resolvedTitle,
-      thumbnailUrl: resolvedThumb,
-      fileName,
-      localFilePath,
-      status: 'downloading',
-      progress: 5,
-    });
+    updateJob(
+      jobId,
+      {
+        title: resolvedTitle,
+        thumbnailUrl: resolvedThumb,
+        fileName,
+        localFilePath,
+        status: 'downloading',
+        progress: 5,
+      },
+      true
+    );
 
     const args = [
       job.videoUrl,
@@ -172,102 +231,103 @@ async function processJob(jobId: string): Promise<void> {
       args.push('--ffmpeg-location', ffmpegPath);
     }
 
-    await new Promise<void>((resolve, reject) => {
-      const emitter = ytDlp.exec(args);
+    const { child, done } = spawnYtDlp(ytDlpPath, args, (prog) => {
+      const current = jobs.get(jobId);
+      if (!current || isCancelled(jobId)) return;
 
-      activeControllers.set(jobId, {
-        abort: () => {
-          try {
-            emitter.ytDlpProcess?.kill('SIGKILL');
-          } catch {
-            // Ignore kill error
-          }
-        },
-      });
+      const rawPct = typeof prog.percent === 'number' ? prog.percent : current.progress;
+      const pct = Math.min(
+        job.destination === 'google_drive' ? 85 : 99,
+        Math.max(5, Math.round(rawPct))
+      );
+      const totalBytes = parseSizeToBytes(prog.totalSize);
+      const downloadedBytes =
+        totalBytes > 0 ? Math.round((pct / 100) * totalBytes) : current.downloadedBytes;
 
-      emitter.on('progress', (prog: { percent?: number; totalSize?: string }) => {
-        const current = jobs.get(jobId);
-        if (!current || current.status === 'cancelled') return;
-
-        const rawPct = typeof prog.percent === 'number' ? prog.percent : current.progress;
-        const pct = Math.min(
-          job.destination === 'google_drive' ? 85 : 99,
-          Math.max(5, Math.round(rawPct))
-        );
-        const totalBytes = parseSizeToBytes(prog.totalSize);
-        const downloadedBytes =
-          totalBytes > 0 ? Math.round((pct / 100) * totalBytes) : current.downloadedBytes;
-
-        updateJob(jobId, {
-          progress: pct,
-          totalBytes,
-          downloadedBytes,
-        });
-      });
-
-      emitter.on('error', (err: Error) => {
-        reject(err);
-      });
-
-      emitter.on('close', (code: number | null) => {
-        if (code === 0) {
-          resolve();
-        } else {
-          reject(new Error(`yt-dlp exited with code ${code}`));
-        }
+      updateJob(jobId, {
+        progress: pct,
+        totalBytes,
+        downloadedBytes,
       });
     });
 
+    activeControllers.set(jobId, {
+      abort: () => killProcessTree(child),
+    });
+
+    await done;
     activeControllers.delete(jobId);
 
-    const afterDownload = jobs.get(jobId);
-    if (!afterDownload || afterDownload.status === 'cancelled') {
-      if (fs.existsSync(localFilePath)) {
-        fs.unlinkSync(localFilePath);
-      }
+    if (isCancelled(jobId)) {
       return;
     }
 
     if (job.destination === 'google_drive') {
-      updateJob(jobId, { status: 'uploading_drive', progress: 90 });
+      updateJob(jobId, { status: 'uploading_drive', progress: 86 }, true);
       const driveResult = await driveService.uploadFile(
         localFilePath,
         fileName,
-        mimeType
+        mimeType,
+        (uploadPct) => {
+          const scaled = 86 + Math.round((uploadPct / 100) * 13);
+          updateJob(jobId, { progress: Math.min(99, scaled) });
+        }
       );
-      updateJob(jobId, {
-        status: 'completed',
-        progress: 100,
-        driveFileId: driveResult.fileId,
-        driveWebViewLink: driveResult.webViewLink,
-      });
+      updateJob(
+        jobId,
+        {
+          status: 'completed',
+          progress: 100,
+          localFilePath: undefined,
+          driveFileId: driveResult.fileId,
+          driveWebViewLink: driveResult.webViewLink,
+        },
+        true
+      );
     } else {
+      keepLocalFile = true;
       const stat = fs.existsSync(localFilePath) ? fs.statSync(localFilePath) : null;
-      updateJob(jobId, {
-        status: 'completed',
-        progress: 100,
-        totalBytes: stat?.size ?? afterDownload.totalBytes,
-        downloadedBytes: stat?.size ?? afterDownload.downloadedBytes,
-      });
+      updateJob(
+        jobId,
+        {
+          status: 'completed',
+          progress: 100,
+          totalBytes: stat?.size ?? jobs.get(jobId)?.totalBytes ?? 0,
+          downloadedBytes: stat?.size ?? jobs.get(jobId)?.downloadedBytes ?? 0,
+        },
+        true
+      );
     }
 
     logger.info('DownloadService', `Completed job ${jobId}: ${fileName}`);
   } catch (error) {
     activeControllers.delete(jobId);
+
     const current = jobs.get(jobId);
-    if (current?.status === 'cancelled') {
+    if (!current || current.status === 'cancelled') {
       return;
     }
     const message = error instanceof Error ? error.message : 'Download failed.';
     logger.error('DownloadService', `Job ${jobId} failed: ${message}`);
-    updateJob(jobId, {
-      status: 'failed',
-      error: message,
-    });
+    updateJob(
+      jobId,
+      {
+        status: 'failed',
+        localFilePath: undefined,
+        error: message,
+      },
+      true
+    );
+  } finally {
+    if (!keepLocalFile) {
+      cleanupPartialFiles(localFilePath);
+    }
+    pruneFinishedJobsIfNeeded();
   }
 }
 
 function drainQueue(): void {
+  if (isShuttingDown) return;
   while (runningCount < env.MAX_CONCURRENT_DOWNLOADS && queue.length > 0) {
     const nextId = queue.shift();
     if (!nextId) break;
@@ -324,9 +384,10 @@ export const downloadService = {
       jobs.set(id, job);
       queue.push(id);
       created.push(job);
-      emitJobUpdate(job);
+      emitJobUpdate(job, true);
     }
 
+    pruneFinishedJobsIfNeeded();
     drainQueue();
     return created;
   },
@@ -352,26 +413,31 @@ export const downloadService = {
       controller.abort();
       activeControllers.delete(id);
     }
-    const updated = updateJob(id, { status: 'cancelled' });
-    if (job.localFilePath && fs.existsSync(job.localFilePath)) {
-      try {
-        fs.unlinkSync(job.localFilePath);
-      } catch {
-        // Ignore cleanup errors
-      }
-    }
+    const updated = updateJob(id, { status: 'cancelled', localFilePath: undefined }, true);
+    cleanupPartialFiles(job.localFilePath);
     return updated;
   },
 
   retryJob(id: string): DownloadJob {
     const job = this.getJob(id);
-    const updated = updateJob(id, {
-      status: 'queued',
-      progress: 0,
-      downloadedBytes: 0,
-      totalBytes: 0,
-      error: undefined,
-    });
+    if (job.status !== 'failed' && job.status !== 'cancelled') {
+      throw new ValidationError(
+        `Cannot retry job in "${job.status}" state. Only failed or cancelled jobs can be retried.`
+      );
+    }
+
+    const updated = updateJob(
+      id,
+      {
+        status: 'queued',
+        progress: 0,
+        downloadedBytes: 0,
+        totalBytes: 0,
+        localFilePath: undefined,
+        error: undefined,
+      },
+      true
+    );
     queue.push(job.id);
     drainQueue();
     return updated;
@@ -382,9 +448,19 @@ export const downloadService = {
     for (const [id, job] of jobs.entries()) {
       if (['completed', 'failed', 'cancelled'].includes(job.status)) {
         jobs.delete(id);
+        lastEmitAt.delete(id);
         removed += 1;
       }
     }
     return removed;
+  },
+
+  shutdown(): void {
+    isShuttingDown = true;
+    queue.length = 0;
+    for (const controller of activeControllers.values()) {
+      controller.abort();
+    }
+    activeControllers.clear();
   },
 };

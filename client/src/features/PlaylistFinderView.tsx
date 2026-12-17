@@ -22,8 +22,7 @@ export function PlaylistFinderView() {
     findPlaylists,
   } = useChannelPlaylists();
 
-  const openPlaylistInDownloader = useAppStore((s) => s.openPlaylistInDownloader);
-  const openChannelInDownloader = useAppStore((s) => s.openChannelInDownloader);
+  const openInDownloader = useAppStore((s) => s.openInDownloader);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
@@ -86,7 +85,7 @@ export function PlaylistFinderView() {
             variant="secondary"
             size="sm"
             icon={<Download size={14} />}
-            onClick={() => openChannelInDownloader(channel.id)}
+            onClick={() => openInDownloader(channel.id)}
           >
             Download Entire Channel
           </Button>
@@ -189,7 +188,7 @@ export function PlaylistFinderView() {
                     size="sm"
                     style={{ flex: 1 }}
                     icon={<Download size={14} />}
-                    onClick={() => openPlaylistInDownloader(pl.url)}
+                    onClick={() => openInDownloader(pl.url)}
                   >
                     Download Playlist
                   </Button>

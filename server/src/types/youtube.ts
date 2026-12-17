@@ -105,3 +105,49 @@ export interface GoogleDriveStatus {
   folderName: string;
   folderId?: string;
 }
+
+export interface DriveFileSummary {
+  id: string;
+  name: string;
+  size?: string;
+  mimeType?: string;
+  createdTime?: string;
+  webViewLink?: string;
+}
+
+export interface ServerHealth {
+  status: string;
+  environment: string;
+  youtubeApiConfigured: boolean;
+  googleDriveConfigured: boolean;
+  downloadDir: string;
+}
+
+export interface YouTubeResolvedPlaylistMeta {
+  id: string;
+  title: string;
+  channelTitle: string;
+  itemCount?: number;
+  thumbnailUrl?: string;
+  url: string;
+}
+
+export type YouTubeResolveResponse =
+  | {
+      detectedKind: 'video';
+      hasPlaylist: boolean;
+      playlistId?: string;
+      video: YouTubeVideoSummary;
+    }
+  | {
+      detectedKind: 'playlist';
+      playlist: YouTubeResolvedPlaylistMeta;
+      items: YouTubeVideoSummary[];
+      nextPageToken?: string;
+    }
+  | {
+      detectedKind: 'channel';
+      channel: YouTubeChannelInfo;
+      items: YouTubeVideoSummary[];
+      nextPageToken?: string;
+    };

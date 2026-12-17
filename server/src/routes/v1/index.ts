@@ -24,6 +24,7 @@ router.get('/health', (_req, res) => {
 router.get('/drive/callback', asyncHandler(driveController.callback));
 
 // YouTube Data API & Inspection
+router.post('/youtube/resolve', asyncHandler(youtubeController.resolveUrl));
 router.get('/youtube/channel/playlists', asyncHandler(youtubeController.findChannelPlaylists));
 router.get('/youtube/channel/videos', asyncHandler(youtubeController.getChannelVideos));
 router.get('/youtube/playlist/videos', asyncHandler(youtubeController.getPlaylistVideos));

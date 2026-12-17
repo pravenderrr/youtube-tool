@@ -22,18 +22,20 @@ interface ApiEnvelope<T> {
 }
 
 let runtimeYouTubeApiKey = '';
-let runtimeAuthToken = '';
 
 export function setRuntimeYouTubeApiKey(key: string): void {
   runtimeYouTubeApiKey = key.trim();
 }
 
-export function setRuntimeAuthToken(token: string): void {
-  runtimeAuthToken = token.trim();
+export function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === 'AbortError';
 }
 
-export function getRuntimeAuthToken(): string {
-  return runtimeAuthToken;
+export function getErrorMessage(err: unknown, fallback = 'An unexpected error occurred.'): string {
+  if (err instanceof ApiError || err instanceof Error) {
+    return err.message || fallback;
+  }
+  return fallback;
 }
 
 export async function apiRequest<T>(
@@ -47,9 +49,6 @@ export async function apiRequest<T>(
   if (runtimeYouTubeApiKey) {
     headers.set('x-youtube-api-key', runtimeYouTubeApiKey);
   }
-  if (runtimeAuthToken) {
-    headers.set('Authorization', `Bearer ${runtimeAuthToken}`);
-  }
 
   let response: Response;
   try {
@@ -57,7 +56,10 @@ export async function apiRequest<T>(
       ...options,
       headers,
     });
-  } catch {
+  } catch (err) {
+    if (isAbortError(err)) {
+      throw err;
+    }
     throw new ApiError(
       'Unable to reach the YouTube Tool backend server. Ensure the API is running.',
       0,

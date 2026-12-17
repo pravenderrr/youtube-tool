@@ -1,24 +1,19 @@
 import { create } from 'zustand';
-import {
-  setRuntimeAuthToken,
-  setRuntimeYouTubeApiKey,
-} from '../services/api/apiClient';
-import { authApi, type AuthUser } from '../services/api/authApi';
+import { getErrorMessage, setRuntimeYouTubeApiKey } from '../services/api/apiClient';
 import { driveApi } from '../services/api/driveApi';
 import { youtubeApi } from '../services/api/youtubeApi';
 import type {
   DownloadDestination,
   DownloadJob,
+  DownloadStatus,
   GoogleDriveStatus,
   ServerHealth,
   VideoResolution,
 } from '../types/youtube';
 
 export type ActiveTab =
+  | 'downloader'
   | 'playlist-finder'
-  | 'video-downloader'
-  | 'playlist-downloader'
-  | 'channel-downloader'
   | 'downloads'
   | 'settings';
 
@@ -32,7 +27,19 @@ export interface ToastMessage {
 }
 
 const STORAGE_KEY = 'youtube_tool_prefs_v1';
-const AUTH_STORAGE_KEY = 'youtube_tool_auth_v1';
+const ACTIVE_STATUSES = new Set<DownloadStatus>([
+  'queued',
+  'fetching_info',
+  'downloading',
+  'uploading_drive',
+]);
+const FINISHED_STATUSES = new Set<DownloadStatus>([
+  'completed',
+  'failed',
+  'cancelled',
+]);
+
+const toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 interface StoredPrefs {
   theme: ThemeMode;
@@ -69,22 +76,6 @@ function loadPrefs(): StoredPrefs {
   };
 }
 
-function loadAuth(): { token: string; user: AuthUser | null } {
-  try {
-    const raw = localStorage.getItem(AUTH_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as { token?: string; user?: AuthUser };
-      if (parsed.token && parsed.user) {
-        setRuntimeAuthToken(parsed.token);
-        return { token: parsed.token, user: parsed.user };
-      }
-    }
-  } catch {
-    // Ignore storage errors
-  }
-  return { token: '', user: null };
-}
-
 function savePrefs(prefs: StoredPrefs): void {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
@@ -93,34 +84,42 @@ function savePrefs(prefs: StoredPrefs): void {
   }
 }
 
+function computeJobSummary(jobsById: Record<string, DownloadJob>, jobIds: string[]) {
+  let activeJobCount = 0;
+  let hasFinishedJobs = false;
+  for (const id of jobIds) {
+    const status = jobsById[id]?.status;
+    if (!status) continue;
+    if (ACTIVE_STATUSES.has(status)) activeJobCount += 1;
+    if (FINISHED_STATUSES.has(status)) hasFinishedJobs = true;
+  }
+  return { activeJobCount, hasFinishedJobs };
+}
+
 const initialPrefs = loadPrefs();
-const initialAuth = loadAuth();
 
 interface AppState {
-  // Auth
-  authToken: string;
-  currentUser: AuthUser | null;
-
   activeTab: ActiveTab;
   theme: ThemeMode;
   youtubeApiKey: string;
   defaultResolution: VideoResolution;
   defaultDestination: DownloadDestination;
 
-  prefilledPlaylistUrl: string;
-  prefilledChannelUrl: string;
+  prefilledDownloadUrl: string;
 
   serverHealth: ServerHealth | null;
   driveStatus: GoogleDriveStatus;
   localFolderHandle: FileSystemDirectoryHandle | null;
   localFolderName: string;
 
-  jobs: DownloadJob[];
+  // Normalized download queue state to avoid unnecessary row/sidebar re-renders
+  jobsById: Record<string, DownloadJob>;
+  jobIds: string[];
+  activeJobCount: number;
+  hasFinishedJobs: boolean;
+
   toasts: ToastMessage[];
 
-  // Actions
-  login: (email: string, password: string) => Promise<void>;
-  logout: () => void;
   pickLocalFolder: () => Promise<void>;
   clearLocalFolder: () => void;
 
@@ -129,8 +128,8 @@ interface AppState {
   setYouTubeApiKey: (key: string) => void;
   setDefaultResolution: (res: VideoResolution) => void;
   setDefaultDestination: (dest: DownloadDestination) => void;
-  openPlaylistInDownloader: (playlistUrl: string) => void;
-  openChannelInDownloader: (channelUrl: string) => void;
+  openInDownloader: (url: string) => void;
+  clearPrefilledDownloadUrl: () => void;
 
   setJobs: (jobs: DownloadJob[]) => void;
   upsertJob: (job: DownloadJob) => void;
@@ -144,17 +143,13 @@ interface AppState {
 }
 
 export const useAppStore = create<AppState>((set, get) => ({
-  authToken: initialAuth.token,
-  currentUser: initialAuth.user,
-
-  activeTab: 'playlist-finder',
+  activeTab: 'downloader',
   theme: initialPrefs.theme,
   youtubeApiKey: initialPrefs.youtubeApiKey,
   defaultResolution: initialPrefs.defaultResolution,
   defaultDestination: initialPrefs.defaultDestination,
 
-  prefilledPlaylistUrl: '',
-  prefilledChannelUrl: '',
+  prefilledDownloadUrl: '',
 
   serverHealth: null,
   driveStatus: {
@@ -165,7 +160,11 @@ export const useAppStore = create<AppState>((set, get) => ({
   localFolderHandle: null,
   localFolderName: 'Browser Default Downloads',
 
-  jobs: [],
+  jobsById: {},
+  jobIds: [],
+  activeJobCount: 0,
+  hasFinishedJobs: false,
+
   toasts: [],
 
   pickLocalFolder: async () => {
@@ -195,20 +194,6 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   clearLocalFolder: () => {
     set({ localFolderHandle: null, localFolderName: 'Browser Default Downloads' });
-  },
-
-  login: async (email, password) => {
-    const { token, user } = await authApi.login(email, password);
-    setRuntimeAuthToken(token);
-    localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ token, user }));
-    set({ authToken: token, currentUser: user });
-    await get().refreshSystemStatus();
-  },
-
-  logout: () => {
-    setRuntimeAuthToken('');
-    localStorage.removeItem(AUTH_STORAGE_KEY);
-    set({ authToken: '', currentUser: null, jobs: [] });
   },
 
   setActiveTab: (activeTab) => set({ activeTab }),
@@ -255,29 +240,43 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
   },
 
-  openPlaylistInDownloader: (playlistUrl) =>
+  openInDownloader: (url) =>
     set({
-      prefilledPlaylistUrl: playlistUrl,
-      activeTab: 'playlist-downloader',
+      prefilledDownloadUrl: url,
+      activeTab: 'downloader',
     }),
 
-  openChannelInDownloader: (channelUrl) =>
-    set({
-      prefilledChannelUrl: channelUrl,
-      activeTab: 'channel-downloader',
-    }),
+  clearPrefilledDownloadUrl: () => set({ prefilledDownloadUrl: '' }),
 
-  setJobs: (jobs) => set({ jobs }),
+  setJobs: (jobs) => {
+    const jobsById: Record<string, DownloadJob> = {};
+    const jobIds: string[] = [];
+    for (const job of jobs) {
+      jobsById[job.id] = job;
+      jobIds.push(job.id);
+    }
+    const { activeJobCount, hasFinishedJobs } = computeJobSummary(jobsById, jobIds);
+    set({ jobsById, jobIds, activeJobCount, hasFinishedJobs });
+  },
 
   upsertJob: (job) =>
     set((state) => {
-      const idx = state.jobs.findIndex((j) => j.id === job.id);
-      if (idx === -1) {
-        return { jobs: [job, ...state.jobs] };
+      const prevJob = state.jobsById[job.id];
+      const nextById = { ...state.jobsById, [job.id]: job };
+      const nextIds = prevJob ? state.jobIds : [job.id, ...state.jobIds];
+
+      if (prevJob && prevJob.status === job.status) {
+        // High-frequency progress tick: only update jobsById[id], keeping jobIds & counts referentially identical
+        return { jobsById: nextById };
       }
-      const next = [...state.jobs];
-      next[idx] = job;
-      return { jobs: next };
+
+      const { activeJobCount, hasFinishedJobs } = computeJobSummary(nextById, nextIds);
+      return {
+        jobsById: nextById,
+        jobIds: nextIds,
+        activeJobCount,
+        hasFinishedJobs,
+      };
     }),
 
   refreshSystemStatus: async () => {
@@ -329,10 +328,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       get().addToast({
         tone: 'info',
         title: 'Google Drive Setup Required',
-        description:
-          error instanceof Error
-            ? error.message
-            : 'Enter your Google OAuth Client ID & Secret in Settings.',
+        description: getErrorMessage(
+          error,
+          'Enter your Google OAuth Client ID & Secret in Settings.'
+        ),
       });
     }
   },
@@ -350,7 +349,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       get().addToast({
         tone: 'error',
         title: 'Failed to Disconnect',
-        description: error instanceof Error ? error.message : 'Unknown error',
+        description: getErrorMessage(error),
       });
     }
   },
@@ -358,13 +357,20 @@ export const useAppStore = create<AppState>((set, get) => ({
   addToast: (toast) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     set((state) => ({ toasts: [...state.toasts, { ...toast, id }] }));
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       get().dismissToast(id);
     }, 5000);
+    toastTimers.set(id, timer);
   },
 
-  dismissToast: (id) =>
+  dismissToast: (id) => {
+    const timer = toastTimers.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      toastTimers.delete(id);
+    }
     set((state) => ({
       toasts: state.toasts.filter((t) => t.id !== id),
-    })),
+    }));
+  },
 }));

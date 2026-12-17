@@ -4,17 +4,15 @@ import type {
   DownloadJob,
   VideoResolution,
 } from '../../types/youtube';
-import { apiRequest, getRuntimeAuthToken } from './apiClient';
+import { apiRequest } from './apiClient';
 
 export const downloadApi = {
   getEventsUrl(): string {
-    const token = encodeURIComponent(getRuntimeAuthToken());
-    return `${clientEnv.apiBaseUrl}/downloads/events?token=${token}`;
+    return `${clientEnv.apiBaseUrl}/downloads/events`;
   },
 
   getFileDownloadUrl(jobId: string): string {
-    const token = encodeURIComponent(getRuntimeAuthToken());
-    return `${clientEnv.apiBaseUrl}/downloads/${encodeURIComponent(jobId)}/file?token=${token}`;
+    return `${clientEnv.apiBaseUrl}/downloads/${encodeURIComponent(jobId)}/file`;
   },
 
   listJobs(): Promise<DownloadJob[]> {

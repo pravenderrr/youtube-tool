@@ -1,9 +1,11 @@
 import type { Request, Response } from 'express';
 import fs from 'fs';
 import { z } from 'zod';
+import { env } from '../config/env.js';
 import { downloadEvents, downloadService } from '../services/downloadService.js';
 import { youtubeDataService } from '../services/youtubeDataService.js';
 import { NotFoundError } from '../utils/errors.js';
+import { assertPathInsideDir, sanitizeFilename } from '../utils/fileUtils.js';
 
 const resolutionSchema = z.enum([
   'highest',
@@ -17,10 +19,20 @@ const resolutionSchema = z.enum([
 ]);
 
 const destinationSchema = z.enum(['local', 'google_drive']);
+const jobIdParamsSchema = z.object({
+  id: z.string().uuid('Invalid download job ID.'),
+});
+const videoIdArraySchema = z
+  .array(z.string().regex(/^[A-Za-z0-9_-]{11}$/, 'Invalid YouTube video ID.'))
+  .max(500)
+  .optional();
 
 function getApiKeyOverride(req: Request): string | undefined {
   const headerKey = req.header('x-youtube-api-key');
-  return headerKey && headerKey.trim().length > 0 ? headerKey.trim() : undefined;
+  if (!headerKey) return undefined;
+  const trimmed = headerKey.trim();
+  if (!trimmed) return undefined;
+  return z.string().max(128).parse(trimmed);
 }
 
 export const downloadController = {
@@ -41,24 +53,32 @@ export const downloadController = {
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders();
 
-    // Send initial snapshot
+    const safeWrite = (chunk: string) => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(chunk);
+      }
+    };
+
     const snapshot = downloadService.listJobs();
-    res.write(`event: snapshot\ndata: ${JSON.stringify(snapshot)}\n\n`);
+    safeWrite(`event: snapshot\ndata: ${JSON.stringify(snapshot)}\n\n`);
 
     const onUpdate = (job: unknown) => {
-      res.write(`event: job_update\ndata: ${JSON.stringify(job)}\n\n`);
+      safeWrite(`event: job_update\ndata: ${JSON.stringify(job)}\n\n`);
     };
 
     downloadEvents.on('job_update', onUpdate);
 
     const heartbeat = setInterval(() => {
-      res.write(': heartbeat\n\n');
+      safeWrite(': heartbeat\n\n');
     }, 20000);
 
-    req.on('close', () => {
+    const cleanup = () => {
       clearInterval(heartbeat);
       downloadEvents.off('job_update', onUpdate);
-    });
+    };
+
+    req.on('close', cleanup);
+    res.on('error', cleanup);
   },
 
   /**
@@ -66,11 +86,11 @@ export const downloadController = {
    */
   async enqueueVideo(req: Request, res: Response): Promise<void> {
     const schema = z.object({
-      videoUrl: z.string().min(1),
+      videoUrl: z.string().trim().min(1).max(2048),
       resolution: resolutionSchema.default('highest'),
       destination: destinationSchema.default('local'),
-      title: z.string().optional(),
-      thumbnailUrl: z.string().optional(),
+      title: z.string().max(300).optional(),
+      thumbnailUrl: z.string().url().max(2048).optional(),
     });
     const payload = schema.parse(req.body);
     const jobs = downloadService.enqueueVideos([payload]);
@@ -82,10 +102,10 @@ export const downloadController = {
    */
   async enqueuePlaylist(req: Request, res: Response): Promise<void> {
     const schema = z.object({
-      playlistUrlOrId: z.string().min(1),
+      playlistUrlOrId: z.string().trim().min(1).max(2048),
       resolution: resolutionSchema.default('720p'),
       destination: destinationSchema.default('local'),
-      videoIds: z.array(z.string()).optional(),
+      videoIds: videoIdArraySchema,
     });
     const payload = schema.parse(req.body);
     const playlistData = await youtubeDataService.getPlaylistVideos(
@@ -124,10 +144,10 @@ export const downloadController = {
    */
   async enqueueChannel(req: Request, res: Response): Promise<void> {
     const schema = z.object({
-      channelUrlOrId: z.string().min(1),
+      channelUrlOrId: z.string().trim().min(1).max(2048),
       resolution: resolutionSchema.default('720p'),
       destination: destinationSchema.default('local'),
-      videoIds: z.array(z.string()).optional(),
+      videoIds: videoIdArraySchema,
       limit: z.coerce.number().int().min(1).max(500).default(100),
     });
     const payload = schema.parse(req.body);
@@ -167,7 +187,8 @@ export const downloadController = {
    * POST /api/v1/downloads/:id/cancel
    */
   async cancel(req: Request, res: Response): Promise<void> {
-    const job = downloadService.cancelJob(String(req.params.id));
+    const { id } = jobIdParamsSchema.parse(req.params);
+    const job = downloadService.cancelJob(id);
     res.json({ success: true, data: job });
   },
 
@@ -175,7 +196,8 @@ export const downloadController = {
    * POST /api/v1/downloads/:id/retry
    */
   async retry(req: Request, res: Response): Promise<void> {
-    const job = downloadService.retryJob(String(req.params.id));
+    const { id } = jobIdParamsSchema.parse(req.params);
+    const job = downloadService.retryJob(id);
     res.json({ success: true, data: job });
   },
 
@@ -191,10 +213,18 @@ export const downloadController = {
    * GET /api/v1/downloads/:id/file
    */
   async downloadFile(req: Request, res: Response): Promise<void> {
-    const job = downloadService.getJob(String(req.params.id));
-    if (!job.localFilePath || !fs.existsSync(job.localFilePath)) {
+    const { id } = jobIdParamsSchema.parse(req.params);
+    const job = downloadService.getJob(id);
+    if (!job.localFilePath) {
       throw new NotFoundError('Downloaded file is no longer available on disk.');
     }
-    res.download(job.localFilePath, job.fileName ?? `${job.title}.mp4`);
+
+    const safePath = assertPathInsideDir(env.DOWNLOAD_DIR, job.localFilePath);
+    if (!fs.existsSync(safePath)) {
+      throw new NotFoundError('Downloaded file is no longer available on disk.');
+    }
+
+    const downloadName = sanitizeFilename(job.fileName ?? `${job.title}.mp4`);
+    res.download(safePath, downloadName);
   },
 };

@@ -35,7 +35,7 @@ const users = new Map<string, UserRecord>();
 const initialUser = createRecord(
   env.APP_ADMIN_EMAIL,
   env.APP_ADMIN_PASSWORD,
-  'Pintu Singh'
+  'Admin'
 );
 users.set(initialUser.email, initialUser);
 
@@ -82,6 +82,10 @@ export const authService = {
    * Verifies a signed session token and returns the authenticated user.
    */
   verifyToken(token: string): AuthUser {
+    if (!token || token.length > 2048) {
+      throw new UnauthorizedError('Invalid session token.');
+    }
+
     const parts = token.split('.');
     if (parts.length !== 2) {
       throw new UnauthorizedError('Invalid session token.');
@@ -99,11 +103,21 @@ export const authService = {
       throw new UnauthorizedError('Invalid session signature.');
     }
 
-    const decoded = JSON.parse(
-      Buffer.from(payloadB64, 'base64url').toString('utf8')
-    ) as { email: string; name: string; exp: number };
+    let decoded: { email?: unknown; name?: unknown; exp?: unknown };
+    try {
+      decoded = JSON.parse(
+        Buffer.from(payloadB64, 'base64url').toString('utf8')
+      ) as { email?: unknown; name?: unknown; exp?: unknown };
+    } catch {
+      throw new UnauthorizedError('Malformed session payload.');
+    }
 
-    if (!decoded.exp || decoded.exp < Date.now()) {
+    if (
+      typeof decoded.email !== 'string' ||
+      typeof decoded.name !== 'string' ||
+      typeof decoded.exp !== 'number' ||
+      decoded.exp < Date.now()
+    ) {
       throw new UnauthorizedError('Session has expired. Please sign in again.');
     }
 

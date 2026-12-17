@@ -2,15 +2,14 @@ import {
   Activity,
   Cloud,
   Download,
-  ListVideo,
   Moon,
   Search,
   Settings,
   Sun,
-  Tv,
   Youtube,
 } from 'lucide-react';
 import type { ReactNode } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { useAppStore, type ActiveTab } from '../../store/useAppStore';
 import { Badge } from '../ui/Badge';
 
@@ -22,41 +21,39 @@ interface NavItem {
 
 const TOOL_ITEMS: NavItem[] = [
   {
+    id: 'downloader',
+    label: 'Download',
+    icon: <Download size={16} />,
+  },
+  {
     id: 'playlist-finder',
     label: 'Playlist Finder',
     icon: <Search size={16} />,
   },
-  {
-    id: 'video-downloader',
-    label: 'Video Downloader',
-    icon: <Download size={16} />,
-  },
-  {
-    id: 'playlist-downloader',
-    label: 'Playlist Downloader',
-    icon: <ListVideo size={16} />,
-  },
-  {
-    id: 'channel-downloader',
-    label: 'Channel Downloader',
-    icon: <Tv size={16} />,
-  },
 ];
 
 export function Sidebar() {
-  const activeTab = useAppStore((s) => s.activeTab);
-  const setActiveTab = useAppStore((s) => s.setActiveTab);
-  const theme = useAppStore((s) => s.theme);
-  const toggleTheme = useAppStore((s) => s.toggleTheme);
-  const jobs = useAppStore((s) => s.jobs);
-  const driveStatus = useAppStore((s) => s.driveStatus);
-  const connectGoogleDrive = useAppStore((s) => s.connectGoogleDrive);
-
-  const activeCount = jobs.filter((j) =>
-    ['queued', 'fetching_info', 'downloading', 'uploading_drive'].includes(
-      j.status
-    )
-  ).length;
+  const {
+    activeTab,
+    setActiveTab,
+    theme,
+    toggleTheme,
+    activeCount,
+    totalCount,
+    driveStatus,
+    connectGoogleDrive,
+  } = useAppStore(
+    useShallow((s) => ({
+      activeTab: s.activeTab,
+      setActiveTab: s.setActiveTab,
+      theme: s.theme,
+      toggleTheme: s.toggleTheme,
+      activeCount: s.activeJobCount,
+      totalCount: s.jobIds.length,
+      driveStatus: s.driveStatus,
+      connectGoogleDrive: s.connectGoogleDrive,
+    }))
+  );
 
   return (
     <aside className="sidebar">
@@ -161,8 +158,8 @@ export function Sidebar() {
           </span>
           {activeCount > 0 ? (
             <Badge tone="blue">{activeCount}</Badge>
-          ) : jobs.length > 0 ? (
-            <Badge tone="neutral">{jobs.length}</Badge>
+          ) : totalCount > 0 ? (
+            <Badge tone="neutral">{totalCount}</Badge>
           ) : null}
         </button>
 
