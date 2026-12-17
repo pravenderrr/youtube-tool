@@ -3,7 +3,6 @@ import {
   Cloud,
   Download,
   ListVideo,
-  LogOut,
   Moon,
   Search,
   Settings,
@@ -52,8 +51,6 @@ export function Sidebar() {
   const jobs = useAppStore((s) => s.jobs);
   const driveStatus = useAppStore((s) => s.driveStatus);
   const connectGoogleDrive = useAppStore((s) => s.connectGoogleDrive);
-  const currentUser = useAppStore((s) => s.currentUser);
-  const logout = useAppStore((s) => s.logout);
 
   const activeCount = jobs.filter((j) =>
     ['queued', 'fetching_info', 'downloading', 'uploading_drive'].includes(
@@ -105,7 +102,7 @@ export function Sidebar() {
               textOverflow: 'ellipsis',
             }}
           >
-            {currentUser?.email ?? 'Studio Suite'}
+            Local Studio
           </div>
         </div>
       </div>
@@ -253,19 +250,6 @@ export function Sidebar() {
           <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             {theme === 'light' ? <Moon size={16} /> : <Sun size={16} />}
             {theme === 'light' ? 'Dark Mode' : 'Light Mode'}
-          </span>
-        </button>
-
-        {/* Sign Out */}
-        <button
-          type="button"
-          className="nav-item"
-          onClick={logout}
-          style={{ color: 'var(--red)' }}
-        >
-          <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <LogOut size={16} />
-            Sign Out
           </span>
         </button>
       </div>

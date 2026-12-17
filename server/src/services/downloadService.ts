@@ -1,7 +1,6 @@
 import { EventEmitter } from 'events';
 import fs from 'fs';
 import path from 'path';
-import { Readable } from 'stream';
 import { v4 as uuidv4 } from 'uuid';
 import { ClientType, Innertube } from 'youtubei.js';
 import { env } from '../config/env.js';
@@ -203,30 +202,57 @@ async function processJob(jobId: string): Promise<void> {
       progress: 5,
     });
 
-    const response = await fetch(format.url, {
-      signal: controller.signal,
-      headers: {
-        'User-Agent': userAgent,
-      },
-    });
-
-    if (!response.ok || !response.body) {
-      throw new Error(`HTTP ${response.status} while downloading media stream.`);
-    }
-
-    const totalBytes = Number(
-      response.headers.get('content-length') ?? format.content_length ?? 0
-    );
+    const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB chunks (YouTube iOS requires Range requests)
+    let startByte = 0;
+    let totalBytes = Number(format.content_length ?? 0);
     let downloadedBytes = 0;
 
-    await new Promise<void>((resolve, reject) => {
-      const nodeStream = Readable.fromWeb(
-        response.body as import('stream/web').ReadableStream<Uint8Array>
-      );
-      const writeStream = fs.createWriteStream(localFilePath);
+    const writeStream = fs.createWriteStream(localFilePath);
 
-      nodeStream.on('data', (chunk: Buffer) => {
-        downloadedBytes += chunk.length;
+    try {
+      while (true) {
+        if (controller.signal.aborted) {
+          throw new Error('Download cancelled.');
+        }
+
+        const endByte = totalBytes > 0
+          ? Math.min(startByte + CHUNK_SIZE - 1, totalBytes - 1)
+          : startByte + CHUNK_SIZE - 1;
+
+        const chunkRes = await fetch(format.url, {
+          signal: controller.signal,
+          headers: {
+            'User-Agent': userAgent,
+            Range: `bytes=${startByte}-${endByte}`,
+          },
+        });
+
+        if (!chunkRes.ok && chunkRes.status !== 206) {
+          throw new Error(`HTTP ${chunkRes.status} while downloading media stream.`);
+        }
+
+        const contentRange = chunkRes.headers.get('content-range');
+        if (contentRange) {
+          const match = contentRange.match(/\/(\d+)$/);
+          if (match) {
+            totalBytes = Number(match[1]);
+          }
+        } else if (totalBytes === 0) {
+          const len = Number(chunkRes.headers.get('content-length') ?? 0);
+          if (len > 0) totalBytes = len;
+        }
+
+        const arrayBuf = await chunkRes.arrayBuffer();
+        const buf = Buffer.from(arrayBuf);
+        if (buf.length === 0) break;
+
+        await new Promise<void>((res, rej) => {
+          writeStream.write(buf, (err) => (err ? rej(err) : res()));
+        });
+
+        downloadedBytes += buf.length;
+        startByte += buf.length;
+
         const pct =
           totalBytes > 0
             ? Math.min(
@@ -240,21 +266,22 @@ async function processJob(jobId: string): Promise<void> {
           totalBytes,
           progress: pct,
         });
-      });
 
-      nodeStream.on('error', (err) => {
-        writeStream.destroy();
-        reject(err);
-      });
+        if (totalBytes > 0 && downloadedBytes >= totalBytes) {
+          break;
+        }
+        if (chunkRes.status === 200) {
+          break;
+        }
+      }
 
-      writeStream.on('error', (err) => {
-        nodeStream.destroy();
-        reject(err);
+      await new Promise<void>((res, rej) => {
+        writeStream.end((err?: Error | null) => (err ? rej(err) : res()));
       });
-
-      writeStream.on('finish', () => resolve());
-      nodeStream.pipe(writeStream);
-    });
+    } catch (err) {
+      writeStream.destroy();
+      throw err;
+    }
 
     activeControllers.delete(jobId);
 

@@ -1,15 +1,13 @@
 import { Router } from 'express';
 import { env } from '../../config/env.js';
-import { authController } from '../../controllers/authController.js';
 import { downloadController } from '../../controllers/downloadController.js';
 import { driveController } from '../../controllers/driveController.js';
 import { youtubeController } from '../../controllers/youtubeController.js';
-import { requireAuth } from '../../middleware/authMiddleware.js';
 import { asyncHandler } from '../../utils/errors.js';
 
 const router = Router();
 
-// Public health & auth routes
+// Health & capabilities
 router.get('/health', (_req, res) => {
   res.json({
     success: true,
@@ -23,14 +21,7 @@ router.get('/health', (_req, res) => {
   });
 });
 
-router.post('/auth/login', asyncHandler(authController.login));
 router.get('/drive/callback', asyncHandler(driveController.callback));
-
-// Protected routes
-router.use(requireAuth);
-
-router.get('/auth/me', asyncHandler(authController.me));
-router.post('/auth/change-password', asyncHandler(authController.changePassword));
 
 // YouTube Data API & Inspection
 router.get('/youtube/channel/playlists', asyncHandler(youtubeController.findChannelPlaylists));

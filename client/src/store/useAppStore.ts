@@ -282,14 +282,13 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   refreshSystemStatus: async () => {
     try {
-      const health = await youtubeApi.getHealth();
-      set({ serverHealth: health });
-      if (get().authToken) {
-        const drive = await driveApi.getStatus();
-        set({ driveStatus: drive });
-      }
+      const [health, drive] = await Promise.all([
+        youtubeApi.getHealth(),
+        driveApi.getStatus(),
+      ]);
+      set({ serverHealth: health, driveStatus: drive });
     } catch {
-      // Backend might be starting up or session expired
+      // Backend might be starting up
     }
   },
 

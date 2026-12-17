@@ -8,15 +8,12 @@ import type { DownloadJob } from '../types/youtube';
  * once authenticated, and syncs Google Drive OAuth callback query params.
  */
 export function useDownloadStream(): void {
-  const authToken = useAppStore((s) => s.authToken);
   const setJobs = useAppStore((s) => s.setJobs);
   const upsertJob = useAppStore((s) => s.upsertJob);
   const refreshSystemStatus = useAppStore((s) => s.refreshSystemStatus);
   const addToast = useAppStore((s) => s.addToast);
 
   useEffect(() => {
-    if (!authToken) return;
-
     void refreshSystemStatus();
 
     const params = new URLSearchParams(window.location.search);
@@ -59,5 +56,5 @@ export function useDownloadStream(): void {
     return () => {
       eventSource.close();
     };
-  }, [authToken, setJobs, upsertJob, refreshSystemStatus, addToast]);
+  }, [setJobs, upsertJob, refreshSystemStatus, addToast]);
 }

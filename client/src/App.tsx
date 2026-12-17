@@ -3,7 +3,6 @@ import { Sidebar } from './components/layout/Sidebar';
 import { ToastContainer } from './components/ui/ToastContainer';
 import { ChannelDownloaderView } from './features/ChannelDownloaderView';
 import { DownloadsQueueView } from './features/DownloadsQueueView';
-import { LoginView } from './features/LoginView';
 import { PlaylistDownloaderView } from './features/PlaylistDownloaderView';
 import { PlaylistFinderView } from './features/PlaylistFinderView';
 import { SettingsView } from './features/SettingsView';
@@ -14,22 +13,12 @@ import { useAppStore } from './store/useAppStore';
 export function App() {
   useDownloadStream();
 
-  const authToken = useAppStore((s) => s.authToken);
   const activeTab = useAppStore((s) => s.activeTab);
   const theme = useAppStore((s) => s.theme);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
-
-  if (!authToken) {
-    return (
-      <>
-        <LoginView />
-        <ToastContainer />
-      </>
-    );
-  }
 
   return (
     <div className="app-shell">
