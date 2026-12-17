@@ -5,6 +5,7 @@ client/node_modules/
 
 # Builds
 server/dist/
+server/bin/
 client/dist/
 *.tsbuildinfo
 *-player-script.js

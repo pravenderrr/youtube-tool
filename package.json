@@ -4,6 +4,7 @@
   "private": true,
   "description": "YouTube Tool - Channel Playlist Finder, Multi-Resolution Video/Playlist/Channel Downloader with Google Drive Integration",
   "scripts": {
+    "setup": "npm install && npm --prefix server install && npm --prefix client install",
     "dev": "concurrently -n API,WEB -c blue,magenta \"npm run dev:server\" \"npm run dev:client\"",
     "dev:server": "npm --prefix server run dev",
     "dev:client": "npm --prefix client run dev",

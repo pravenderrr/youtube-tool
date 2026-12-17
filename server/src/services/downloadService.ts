@@ -1,8 +1,14 @@
 import { EventEmitter } from 'events';
+import ffmpegStaticImport from 'ffmpeg-static';
 import fs from 'fs';
 import path from 'path';
 import { v4 as uuidv4 } from 'uuid';
 import { ClientType, Innertube } from 'youtubei.js';
+
+const ffmpegPath: string | null =
+  typeof ffmpegStaticImport === 'string'
+    ? ffmpegStaticImport
+    : (ffmpegStaticImport as unknown as { default?: string | null })?.default ?? null;
 import { env } from '../config/env.js';
 import type {
   DownloadDestination,
@@ -17,6 +23,7 @@ import {
 } from '../utils/fileUtils.js';
 import { logger } from '../utils/logger.js';
 import { parseVideoId } from '../utils/youtubeUrlParser.js';
+import { ensureYtDlpBinary, YTDlpWrap } from '../utils/ytDlpBinary.js';
 import { driveService } from './driveService.js';
 
 export interface EnqueueVideoInput {
@@ -28,18 +35,8 @@ export interface EnqueueVideoInput {
   playlistTitle?: string;
 }
 
-interface InnertubeFormat {
-  url?: string;
-  mime_type?: string;
-  has_video?: boolean;
-  has_audio?: boolean;
-  height?: number;
-  bitrate?: number;
-  content_length?: number;
-}
-
 const jobs = new Map<string, DownloadJob>();
-const activeControllers = new Map<string, AbortController>();
+const activeControllers = new Map<string, { abort: () => void }>();
 const queue: string[] = [];
 let runningCount = 0;
 
@@ -64,69 +61,55 @@ function updateJob(id: string, patch: Partial<DownloadJob>): DownloadJob {
   return updated;
 }
 
-function parseExtAndMime(mimeType?: string, isAudioOnly = false): { ext: string; mime: string } {
-  const base = (mimeType ?? '').split(';')[0].trim();
-  if (base.includes('webm')) {
-    return { ext: 'webm', mime: isAudioOnly ? 'audio/webm' : 'video/webm' };
+function buildYtDlpFormatSelector(resolution: VideoResolution): {
+  formatArg: string;
+  ext: string;
+  mimeType: string;
+  extraArgs: string[];
+} {
+  if (resolution === 'audio_only') {
+    return {
+      formatArg: 'bestaudio[ext=m4a]/bestaudio',
+      ext: 'm4a',
+      mimeType: 'audio/mp4',
+      extraArgs: ['-x', '--audio-format', 'm4a'],
+    };
   }
-  if (base.includes('audio/mp4') || isAudioOnly) {
-    return { ext: 'm4a', mime: 'audio/mp4' };
+
+  if (resolution === 'highest') {
+    return {
+      formatArg: 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best',
+      ext: 'mp4',
+      mimeType: 'video/mp4',
+      extraArgs: ['--merge-output-format', 'mp4'],
+    };
   }
-  return { ext: 'mp4', mime: 'video/mp4' };
+
+  const height = Number.parseInt(resolution.replace('p', ''), 10);
+  return {
+    formatArg: `bestvideo[height<=${height}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=${height}]+bestaudio/best[height<=${height}]/best`,
+    ext: 'mp4',
+    mimeType: 'video/mp4',
+    extraArgs: ['--merge-output-format', 'mp4'],
+  };
 }
 
-function selectFormat(
-  formats: InnertubeFormat[],
-  adaptiveFormats: InnertubeFormat[],
-  resolution: VideoResolution
-): { format: InnertubeFormat; ext: string; mimeType: string } {
-  const withUrls = [...formats, ...adaptiveFormats].filter((f) => Boolean(f.url));
-
-  if (resolution === 'audio_only') {
-    const audioOnly = withUrls
-      .filter((f) => f.has_audio && !f.has_video)
-      .sort((a, b) => (b.bitrate ?? 0) - (a.bitrate ?? 0));
-    const bestAudio = audioOnly[0] ?? withUrls.find((f) => f.has_audio);
-    if (!bestAudio) {
-      throw new Error('No audio format available for this video.');
-    }
-    const { ext, mime } = parseExtAndMime(bestAudio.mime_type, true);
-    return { format: bestAudio, ext, mimeType: mime };
-  }
-
-  const combined = withUrls
-    .filter((f) => f.has_video && f.has_audio)
-    .sort((a, b) => (b.height ?? 0) - (a.height ?? 0));
-
-  if (resolution === 'highest' && combined.length > 0) {
-    const best = combined[0];
-    const { ext, mime } = parseExtAndMime(best.mime_type);
-    return { format: best, ext, mimeType: mime };
-  }
-
-  const targetHeight = Number.parseInt(resolution.replace('p', ''), 10);
-
-  // Prefer combined (video+audio) format matching or closest <= targetHeight
-  const exactCombined = combined.find((f) => f.height === targetHeight);
-  if (exactCombined) {
-    const { ext, mime } = parseExtAndMime(exactCombined.mime_type);
-    return { format: exactCombined, ext, mimeType: mime };
-  }
-
-  const closestCombined =
-    combined.find((f) => (f.height ?? 0) <= targetHeight) ?? combined[0];
-
-  if (closestCombined) {
-    const { ext, mime } = parseExtAndMime(closestCombined.mime_type);
-    return { format: closestCombined, ext, mimeType: mime };
-  }
-
-  const anyVideo = withUrls.find((f) => f.has_video);
-  if (!anyVideo) {
-    throw new Error('No downloadable video stream found for this video.');
-  }
-  const { ext, mime } = parseExtAndMime(anyVideo.mime_type);
-  return { format: anyVideo, ext, mimeType: mime };
+function parseSizeToBytes(sizeStr?: string): number {
+  if (!sizeStr) return 0;
+  const match = sizeStr.trim().match(/^([\d.]+)\s*(B|KiB|MiB|GiB|KB|MB|GB)?$/i);
+  if (!match) return 0;
+  const val = Number(match[1]);
+  const unit = (match[2] ?? 'B').toUpperCase();
+  const mult: Record<string, number> = {
+    B: 1,
+    KB: 1000,
+    KIB: 1024,
+    MB: 1000 * 1000,
+    MIB: 1024 * 1024,
+    GB: 1000 * 1000 * 1000,
+    GIB: 1024 * 1024 * 1024,
+  };
+  return Math.round(val * (mult[unit] ?? 1));
 }
 
 async function processJob(jobId: string): Promise<void> {
@@ -135,55 +118,27 @@ async function processJob(jobId: string): Promise<void> {
     return;
   }
 
-  const controller = new AbortController();
-  activeControllers.set(jobId, controller);
-
   try {
     updateJob(jobId, { status: 'fetching_info', progress: 2 });
 
-    const IOS_UA = 'com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)';
-    const ANDROID_UA = 'com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip';
+    const ytDlpPath = await ensureYtDlpBinary();
+    const ytDlp = new YTDlpWrap(ytDlpPath);
 
-    let info: Awaited<ReturnType<Innertube['getBasicInfo']>> | null = null;
-    let userAgent = IOS_UA;
-
-    for (const [ct, ua] of [
-      [ClientType.IOS, IOS_UA],
-      [ClientType.ANDROID, ANDROID_UA],
-    ] as const) {
-      try {
-        const yt = await Innertube.create({ client_type: ct });
-        const candidate = await yt.getBasicInfo(job.videoId);
-        const all = [
-          ...(candidate.streaming_data?.formats ?? []),
-          ...(candidate.streaming_data?.adaptive_formats ?? []),
-        ];
-        if (all.some((f) => Boolean(f.url))) {
-          info = candidate;
-          userAgent = ua;
-          break;
-        }
-      } catch {
-        // Try next client
-      }
+    // Resolve title & thumbnail quickly if still generic
+    let resolvedTitle = job.title;
+    let resolvedThumb = job.thumbnailUrl;
+    try {
+      const yt = await Innertube.create({ client_type: ClientType.IOS });
+      const info = await yt.getBasicInfo(job.videoId);
+      if (info.basic_info.title) resolvedTitle = info.basic_info.title;
+      if (info.basic_info.thumbnail?.[0]?.url) resolvedThumb = info.basic_info.thumbnail[0].url;
+    } catch {
+      // Non-fatal: yt-dlp still downloads by videoUrl
     }
 
-    if (!info) {
-      throw new Error(`No playable streams returned for video "${job.videoId}".`);
-    }
-
-    const resolvedTitle = info.basic_info.title || job.title;
-    const resolvedThumb = info.basic_info.thumbnail?.[0]?.url ?? job.thumbnailUrl;
-
-    const { format, ext, mimeType } = selectFormat(
-      (info.streaming_data?.formats ?? []) as InnertubeFormat[],
-      (info.streaming_data?.adaptive_formats ?? []) as InnertubeFormat[],
+    const { formatArg, ext, mimeType, extraArgs } = buildYtDlpFormatSelector(
       job.resolution
     );
-
-    if (!format.url) {
-      throw new Error('Stream URL is missing for the selected quality.');
-    }
 
     const targetDir = job.playlistTitle
       ? path.join(env.DOWNLOAD_DIR, sanitizeFilename(job.playlistTitle))
@@ -202,86 +157,66 @@ async function processJob(jobId: string): Promise<void> {
       progress: 5,
     });
 
-    const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB chunks (YouTube iOS requires Range requests)
-    let startByte = 0;
-    let totalBytes = Number(format.content_length ?? 0);
-    let downloadedBytes = 0;
+    const args = [
+      job.videoUrl,
+      '-f',
+      formatArg,
+      ...extraArgs,
+      '--no-playlist',
+      '--no-part',
+      '-o',
+      localFilePath,
+    ];
 
-    const writeStream = fs.createWriteStream(localFilePath);
+    if (ffmpegPath) {
+      args.push('--ffmpeg-location', ffmpegPath);
+    }
 
-    try {
-      while (true) {
-        if (controller.signal.aborted) {
-          throw new Error('Download cancelled.');
-        }
+    await new Promise<void>((resolve, reject) => {
+      const emitter = ytDlp.exec(args);
 
-        const endByte = totalBytes > 0
-          ? Math.min(startByte + CHUNK_SIZE - 1, totalBytes - 1)
-          : startByte + CHUNK_SIZE - 1;
-
-        const chunkRes = await fetch(format.url, {
-          signal: controller.signal,
-          headers: {
-            'User-Agent': userAgent,
-            Range: `bytes=${startByte}-${endByte}`,
-          },
-        });
-
-        if (!chunkRes.ok && chunkRes.status !== 206) {
-          throw new Error(`HTTP ${chunkRes.status} while downloading media stream.`);
-        }
-
-        const contentRange = chunkRes.headers.get('content-range');
-        if (contentRange) {
-          const match = contentRange.match(/\/(\d+)$/);
-          if (match) {
-            totalBytes = Number(match[1]);
+      activeControllers.set(jobId, {
+        abort: () => {
+          try {
+            emitter.ytDlpProcess?.kill('SIGKILL');
+          } catch {
+            // Ignore kill error
           }
-        } else if (totalBytes === 0) {
-          const len = Number(chunkRes.headers.get('content-length') ?? 0);
-          if (len > 0) totalBytes = len;
-        }
+        },
+      });
 
-        const arrayBuf = await chunkRes.arrayBuffer();
-        const buf = Buffer.from(arrayBuf);
-        if (buf.length === 0) break;
+      emitter.on('progress', (prog: { percent?: number; totalSize?: string }) => {
+        const current = jobs.get(jobId);
+        if (!current || current.status === 'cancelled') return;
 
-        await new Promise<void>((res, rej) => {
-          writeStream.write(buf, (err) => (err ? rej(err) : res()));
-        });
-
-        downloadedBytes += buf.length;
-        startByte += buf.length;
-
-        const pct =
-          totalBytes > 0
-            ? Math.min(
-                job.destination === 'google_drive' ? 85 : 99,
-                Math.round((downloadedBytes / totalBytes) * 100)
-              )
-            : 50;
+        const rawPct = typeof prog.percent === 'number' ? prog.percent : current.progress;
+        const pct = Math.min(
+          job.destination === 'google_drive' ? 85 : 99,
+          Math.max(5, Math.round(rawPct))
+        );
+        const totalBytes = parseSizeToBytes(prog.totalSize);
+        const downloadedBytes =
+          totalBytes > 0 ? Math.round((pct / 100) * totalBytes) : current.downloadedBytes;
 
         updateJob(jobId, {
-          downloadedBytes,
-          totalBytes,
           progress: pct,
+          totalBytes,
+          downloadedBytes,
         });
-
-        if (totalBytes > 0 && downloadedBytes >= totalBytes) {
-          break;
-        }
-        if (chunkRes.status === 200) {
-          break;
-        }
-      }
-
-      await new Promise<void>((res, rej) => {
-        writeStream.end((err?: Error | null) => (err ? rej(err) : res()));
       });
-    } catch (err) {
-      writeStream.destroy();
-      throw err;
-    }
+
+      emitter.on('error', (err: Error) => {
+        reject(err);
+      });
+
+      emitter.on('close', (code: number | null) => {
+        if (code === 0) {
+          resolve();
+        } else {
+          reject(new Error(`yt-dlp exited with code ${code}`));
+        }
+      });
+    });
 
     activeControllers.delete(jobId);
 
@@ -307,9 +242,12 @@ async function processJob(jobId: string): Promise<void> {
         driveWebViewLink: driveResult.webViewLink,
       });
     } else {
+      const stat = fs.existsSync(localFilePath) ? fs.statSync(localFilePath) : null;
       updateJob(jobId, {
         status: 'completed',
         progress: 100,
+        totalBytes: stat?.size ?? afterDownload.totalBytes,
+        downloadedBytes: stat?.size ?? afterDownload.downloadedBytes,
       });
     }
 

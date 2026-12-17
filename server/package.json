@@ -14,9 +14,11 @@
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
+    "ffmpeg-static": "^5.3.0",
     "googleapis": "^144.0.0",
     "uuid": "^11.1.0",
     "youtubei.js": "^18.3.0",
+    "yt-dlp-wrap": "^2.3.12",
     "zod": "^3.24.2"
   },
   "devDependencies": {
